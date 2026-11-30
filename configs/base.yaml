@@ -9,11 +9,15 @@ paths:
   cache_dir: .cache/svdt
 
 visibility:
-  # v_t = 0.30*q_object + 0.25*q_gripper + 0.20*q_segmentation + 0.25*q_image
-  lambda_object: 0.30
-  lambda_gripper: 0.25
-  lambda_segmentation: 0.20
-  lambda_image_quality: 0.25
+  # v_t = 0.375*q_object + 0.3125*q_gripper + 0.3125*q_image  (data quality only)
+  # The segmentation backend's raw score is model confidence: it stays in the
+  # sidecar raw columns and reaches weighting only as label-free q_perception.
+  # The old 0.30/0.25/0.20/0.25 formula (with q_segmentation) is reproduced by
+  # configs/visibility/legacy_seg_confidence.yaml.
+  lambda_object: 0.375
+  lambda_gripper: 0.3125
+  lambda_segmentation: 0.0
+  lambda_image_quality: 0.3125
   # A component with no evidence is dropped and the remaining lambdas are
   # rescaled; it is never given a default high score.
   missing_policy: renormalize
@@ -48,15 +52,18 @@ reliability:
   continuity_explained_relief: 0.75
 
 confidence:
+  # Label-free: no manual labels, no calibration. Raw scores are normalised by
+  # a reference percentile of clean, non-test episodes (train + val).
   enabled: false
-  calibrator: platt
-  min_samples: 20
-  min_per_class: 2
-  camera_aggregation: mean
+  normalization: reference_percentile   # or identity
+  reference_percentile: 90.0
+  min_reference_samples: 20
+  miss_policy: failure                  # model ran, found nothing -> q = 0
+  camera_aggregation: maximum           # entity perceived if any camera perceives it
+  alignment_max_frames: null            # null -> stride - 1; 0 disables
   model_id: unknown
   model_version: unknown
   predictions_path: outputs/confidence/predictions__{dataset}.csv
-  labels_path: outputs/confidence/labels__{dataset}.csv
   observations_path: outputs/confidence/observations__{dataset}.jsonl
   entities: []
 

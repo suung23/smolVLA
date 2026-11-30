@@ -18,7 +18,7 @@ import numpy as np
 
 from ..config import WeightingConfig
 from ..scoring.sidecar import ScoreSidecar
-from ..weighting.weights import compute_weights, weight_report
+from ..weighting.weights import compute_weights, v_model_score_terms, weight_report
 from .metrics import distribution_summary, ranking_metrics
 
 
@@ -78,6 +78,7 @@ def evaluate_scores(
             v=sidecar.v,
             c=sidecar.c,
             q_perception=sidecar.q_perception,
+            v_model_score_terms=v_model_score_terms(sidecar.meta),
         )
         series["w"] = np.asarray(weights.w, dtype=np.float64)
         out["weighting"] = weight_report(weights)
@@ -149,6 +150,7 @@ def hard_filter_tradeoff(
             v=sidecar.v,
             c=sidecar.c,
             q_perception=sidecar.q_perception,
+            v_model_score_terms=v_model_score_terms(sidecar.meta),
         )
         trust = np.asarray(out.trust, dtype=np.float64)
     else:

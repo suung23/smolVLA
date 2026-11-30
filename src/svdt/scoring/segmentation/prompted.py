@@ -49,11 +49,21 @@ class PromptedSegmenter(Protocol):
     ) -> list[dict[str, dict[str, Any]]]:
         """Return, per frame, ``{role: {"mask": bool (H,W), "score": float}}``.
 
-        A role that was not found must be *omitted* from the frame dict, so the
-        caller can distinguish "model ran and saw nothing" (role present with a
-        zero mask) from "model could not evaluate this role" (role absent).
+        A role the model ran on but did not detect above its detection
+        threshold is *omitted* from the frame dict; the backend turns it into
+        ``evidence=False``. Perception confidence reads that as "not detected"
+        (a model failure), never as a score.
+
+        Optionally the frame dict carries ``PROMPT_SCORES_KEY: {role: {prompt:
+        score}}``: the best raw score per original prompt string, including
+        boxes below the detection threshold. That keeps one score per task
+        entity (e.g. pot, door and handle under the ``object`` role) instead of
+        only the role's best box.
         """
 
+
+#: Frame-dict key under which a segmenter reports per-prompt raw scores.
+PROMPT_SCORES_KEY = "_prompt_scores"
 
 _SEGMENTER_FACTORIES: dict[str, Callable[..., PromptedSegmenter]] = {}
 
@@ -289,10 +299,18 @@ class PromptedSegmentationBackend(SegmentationBackend):
         out: list[SegmentationResult] = []
         for found in per_frame:
             targets: dict[str, TargetObservation] = {}
+            prompt_scores = found.get(PROMPT_SCORES_KEY) or {}
             for role in self.roles:
+                role_scores = {
+                    str(p): float(np.clip(s, 0.0, 1.0))
+                    for p, s in (prompt_scores.get(role) or {}).items()
+                    if s is not None and np.isfinite(s)
+                }
                 hit = found.get(role)
                 if hit is None:
-                    targets[role] = TargetObservation(role=role, evidence=False)
+                    targets[role] = TargetObservation(
+                        role=role, evidence=False, extras={"prompt_scores": role_scores}
+                    )
                     continue
                 mask = np.asarray(hit["mask"]).astype(bool)
                 if self.single_blob:
@@ -309,7 +327,10 @@ class PromptedSegmentationBackend(SegmentationBackend):
                     centroid=centroid_of(mask),
                     mask=mask if keep_masks else None,
                     evidence=True,
-                    extras={"mask_source": hit.get("mask_source", "mask")},
+                    extras={
+                        "mask_source": hit.get("mask_source", "mask"),
+                        "prompt_scores": role_scores,
+                    },
                 )
             out.append(
                 SegmentationResult(
@@ -354,7 +375,14 @@ class _TransformersZeroShotSegmenter:
         device: str = "auto",
         box_threshold: float = 0.3,
         text_threshold: float = 0.25,
+        score_threshold: float | None = None,
     ) -> None:
+        """``box_threshold`` decides what counts as a detection (mask/area).
+
+        ``score_threshold`` (default: ``box_threshold``) is the lower bar for
+        *recording* per-prompt raw scores, so a weak, sub-threshold box still
+        leaves its score for perception confidence instead of vanishing.
+        """
         try:
             import torch  # noqa: F401
             from transformers import AutoModelForZeroShotObjectDetection, AutoProcessor
@@ -368,6 +396,11 @@ class _TransformersZeroShotSegmenter:
         self.device = resolve_device(device)
         self.box_threshold = float(box_threshold)
         self.text_threshold = float(text_threshold)
+        self.score_threshold = (
+            self.box_threshold if score_threshold is None else float(score_threshold)
+        )
+        if not 0.0 <= self.score_threshold <= self.box_threshold:
+            raise ValueError("score_threshold must lie in [0, box_threshold]")
         self.processor = AutoProcessor.from_pretrained(detector_model)
         self.model = AutoModelForZeroShotObjectDetection.from_pretrained(
             detector_model
@@ -391,8 +424,8 @@ class _TransformersZeroShotSegmenter:
         roles = list(prompts)
         # Grounding-DINO expects lowercase, period-separated phrases.
         text = ". ".join(p.lower().rstrip(".") for role in roles for p in prompts[role]) + "."
-        phrase_role: list[tuple[str, str]] = [
-            (p.lower().rstrip("."), role) for role in roles for p in prompts[role]
+        phrase_role: list[tuple[str, str, str]] = [
+            (p.lower().rstrip("."), role, p) for role in roles for p in prompts[role]
         ]
         pil = [Image.fromarray(np.asarray(f, dtype=np.uint8)) for f in images]
         inputs = self.processor(images=pil, text=[text] * len(pil), return_tensors="pt").to(
@@ -403,7 +436,7 @@ class _TransformersZeroShotSegmenter:
         results = self.processor.post_process_grounded_object_detection(
             outputs,
             inputs["input_ids"],
-            threshold=self.box_threshold,
+            threshold=self.score_threshold,
             text_threshold=self.text_threshold,
             target_sizes=[f.shape[:2] for f in images],
         )
@@ -411,16 +444,22 @@ class _TransformersZeroShotSegmenter:
         for frame, res in zip(images, results):
             height, width = frame.shape[:2]
             best: dict[str, dict[str, Any]] = {}
+            prompt_scores: dict[str, dict[str, float]] = {}
             labels = res.get("text_labels", res.get("labels", []))
             for box, score, label in zip(res["boxes"], res["scores"], labels):
                 label_text = str(label).lower().strip().rstrip(".")
-                role = next(
-                    (r for phrase, r in phrase_role if phrase and phrase in label_text),
+                match = next(
+                    ((r, p) for phrase, r, p in phrase_role if phrase and phrase in label_text),
                     None,
                 )
-                if role is None:
+                if match is None:
                     continue
+                role, prompt = match
                 s = float(score)
+                per_role = prompt_scores.setdefault(role, {})
+                per_role[prompt] = max(s, per_role.get(prompt, float("-inf")))
+                if s < self.box_threshold:
+                    continue  # recorded as a score, not as a detection
                 if role in best and best[role]["score"] >= s:
                     continue
                 x0, y0, x1, y1 = (int(round(float(v))) for v in box.tolist())
@@ -429,7 +468,9 @@ class _TransformersZeroShotSegmenter:
                 best[role] = {"mask": mask, "score": s, "mask_source": "box", "box": (x0, y0, x1, y1)}
             if self.sam is not None and best:
                 best = self._refine_with_sam(frame, best)
-            out.append(best)
+            frame_out: dict[str, Any] = dict(best)
+            frame_out[PROMPT_SCORES_KEY] = prompt_scores
+            out.append(frame_out)
         return out
 
     def _refine_with_sam(

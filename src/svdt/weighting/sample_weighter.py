@@ -21,7 +21,13 @@ import numpy as np
 from ..config import WeightingConfig
 from ..ids import TransitionID, make_keys
 from ..scoring.sidecar import ScoreSidecar
-from .weights import WeightResult, chunk_weights, compute_weights, weight_report
+from .weights import (
+    WeightResult,
+    chunk_weights,
+    compute_weights,
+    v_model_score_terms,
+    weight_report,
+)
 
 
 @dataclass
@@ -76,9 +82,15 @@ class TrustSampleWeighter:
             v=sidecar.v,
             c=sidecar.c,
             q_perception=sidecar.q_perception,
+            v_model_score_terms=v_model_score_terms(sidecar.meta),
         )
         self._lookup: dict[str, int] = {str(k): i for i, k in enumerate(sidecar.keys)}
         self._w = np.asarray(self.weights.w, dtype=np.float64)
+        self._w_act = (
+            np.asarray(self.weights.w_action, dtype=np.float64)
+            if self.weights.w_action is not None
+            else None
+        )
 
         self._seen = 0
         self._missing = 0
@@ -88,6 +100,17 @@ class TrustSampleWeighter:
             raise ValueError(
                 f"chunk_alignment={cfg.chunk_alignment!r} needs the policy chunk_size"
             )
+
+    @property
+    def per_step(self) -> bool:
+        """True when batches get (B, H) step weights instead of (B,) sample weights.
+
+        Only ``factorized`` does this. LeRobot's own ``update_policy`` hook
+        multiplies a (B,) per-sample loss, so a per-step weighter must be driven
+        by svdt's training loop (which reduces the policy's element-wise loss;
+        see :mod:`svdt.train.policy_losses`).
+        """
+        return self._w_act is not None
 
     # -- lookup ------------------------------------------------------------ #
 
@@ -107,7 +130,13 @@ class TrustSampleWeighter:
             return 0.0
         return 0.0 if self.cfg.method == "hard_filter" else self.cfg.w_min
 
-    def weights_for_keys(self, keys: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
+    def weights_for_keys(
+        self, keys: Sequence[str], *, action: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Transition weights for ``keys``; ``action=True`` reads ``w_act``."""
+        source = self._w_act if action else self._w
+        if source is None:
+            raise ValueError("action weights exist only for weighting.method='factorized'")
         out = np.empty(len(keys), dtype=np.float64)
         missing = np.zeros(len(keys), dtype=bool)
         for i, key in enumerate(keys):
@@ -116,8 +145,15 @@ class TrustSampleWeighter:
                 out[i] = self._missing_weight()
                 missing[i] = True
             else:
-                out[i] = self._w[pos]
+                out[i] = source[pos]
         return out, missing
+
+    def _chunk_keys(self, episode_index: int, frame_index: int, horizon: int) -> np.ndarray:
+        return make_keys(
+            self.dataset_id,
+            np.full(horizon, int(episode_index), dtype=np.int64),
+            np.arange(int(frame_index), int(frame_index) + horizon, dtype=np.int64),
+        )
 
     # -- the LeRobot hook -------------------------------------------------- #
 
@@ -136,23 +172,27 @@ class TrustSampleWeighter:
             anchor[i], missing[i] = self._weight_for(episode_index[i], frame_index[i])
 
         pad_mask = _batch_pad_mask(batch)
-        if self.cfg.chunk_alignment == "anchor":
+        horizon = (
+            pad_mask.shape[1] if pad_mask is not None else int(self.chunk_size or 1)
+        )
+        if self.per_step:
+            # w[i,k] = w_obs(t_i) * w_act(t_i + k); padded steps carry nothing.
+            act = np.empty((n, horizon), dtype=np.float64)
+            for i in range(n):
+                act[i], _ = self.weights_for_keys(
+                    self._chunk_keys(episode_index[i], frame_index[i], horizon), action=True
+                )
+            w = anchor[:, None] * act
+            if pad_mask is not None:
+                w = np.where(pad_mask, 0.0, w)
+        elif self.cfg.chunk_alignment == "anchor":
             w = chunk_weights(anchor, alignment="anchor", pad_mask=pad_mask)
         else:
-            horizon = (
-                pad_mask.shape[1]
-                if pad_mask is not None
-                else int(self.chunk_size or 1)
-            )
             members = np.empty((n, horizon), dtype=np.float64)
             for i in range(n):
-                base = int(frame_index[i])
-                keys = make_keys(
-                    self.dataset_id,
-                    np.full(horizon, int(episode_index[i]), dtype=np.int64),
-                    np.arange(base, base + horizon, dtype=np.int64),
+                members[i], _ = self.weights_for_keys(
+                    self._chunk_keys(episode_index[i], frame_index[i], horizon)
                 )
-                members[i], _ = self.weights_for_keys(keys)
             w = chunk_weights(
                 anchor,
                 alignment=self.cfg.chunk_alignment,
@@ -177,19 +217,31 @@ class TrustSampleWeighter:
         if self.cfg.normalize_batch_weights and w.sum() > 0:
             # Pure book-keeping: the normalised weighted mean is invariant to a
             # positive rescale. Kept because LeRobot logs raw weight means.
-            w = w * (len(w) / w.sum())
+            w = w * (w.size / w.sum())
+
+        # Per-sample view for running statistics: a step-weighted sample counts
+        # with the mean weight of its non-padding steps.
+        if w.ndim == 2:
+            valid = ~pad_mask if pad_mask is not None else np.ones_like(w, dtype=bool)
+            counts = valid.sum(axis=1)
+            per_sample = np.where(
+                counts > 0, np.where(valid, w, 0.0).sum(axis=1) / np.maximum(counts, 1), 0.0
+            )
+        else:
+            per_sample = np.asarray(w, dtype=np.float64)
 
         self._seen += n
         self._missing += int(missing.sum())
-        self._weight_sum += float(np.asarray(w, dtype=np.float64).sum())
+        self._weight_sum += float(per_sample.sum())
         self._batches += 1
 
         stats = {
-            "mean_weight": round(float(np.mean(w)), 6) if n else 0.0,
-            "min_weight": round(float(np.min(w)), 6) if n else 0.0,
-            "max_weight": round(float(np.max(w)), 6) if n else 0.0,
-            "n_zero_weight": int((np.asarray(w) <= 0).sum()),
+            "mean_weight": round(float(np.mean(per_sample)), 6) if n else 0.0,
+            "min_weight": round(float(np.min(per_sample)), 6) if n else 0.0,
+            "max_weight": round(float(np.max(per_sample)), 6) if n else 0.0,
+            "n_zero_weight": int((per_sample <= 0).sum()),
             "n_missing_score": int(missing.sum()),
+            "per_step": bool(w.ndim == 2),
             "type": self.cfg.method,
         }
         return _to_tensor(w, self.device), stats

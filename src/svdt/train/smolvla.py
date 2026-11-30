@@ -18,6 +18,19 @@ Two consequences worth stating plainly:
    would change the padding reduction (see ``weighting.padding_normalization``).
 2. The dataloader must keep ``episode_index`` and ``frame_index`` in the batch,
    since weights are addressed by stable transition identity.
+
+svdt runs its own loop (``_run_with_lerobot``) that mirrors ``lerobot_train``'s
+optimisation: processors refit to the dataset statistics, uint8 frames scaled to
+[0, 1], ``EpisodeAwareSampler``, the policy's AdamW + cosine-warmup presets,
+gradient clipping and mixed precision. ``weighting.method="factorized"`` needs
+this loop: it weights SmolVLA's element-wise ``(B, H, D)`` loss per chunk step
+(:func:`smolvla_elementwise_losses`), which LeRobot's (B,) hook cannot express.
+
+The same loop also trains ACT (``policy.type: act``, ``pretrained_path: null``;
+see ``configs/train/cabinet_act.yaml``). Its unreduced loss comes from
+:mod:`svdt.train.policy_losses`: the L1 action term is weighted, the CVAE KL
+term is added unweighted, and ACT's missing scheduler preset means a constant
+learning rate, as in ``lerobot_train``.
 """
 
 from __future__ import annotations
@@ -32,6 +45,7 @@ from ..env_info import collect, probe_import, resolve_device
 from ..io_utils import ensure_dir, write_json
 from ..scoring.sidecar import ScoreSidecar, load_sidecar
 from ..weighting.sample_weighter import TrustSampleWeighter, register_with_lerobot
+from .policy_losses import check_supported
 
 
 class TrainingUnavailable(RuntimeError):
@@ -137,8 +151,17 @@ def build_training_plan(
 ) -> SmolVLATrainingPlan:
     """Resolve the run configuration without starting it."""
     notes: list[str] = []
+    if cfg.weighting.method != "uniform":
+        # Fail before anything is written: weighting needs svdt's loss adapter.
+        check_supported(cfg.policy.type)
     chunk_size = cfg.policy.chunk_size
-    if chunk_size is None:
+    if chunk_size is None and not cfg.policy.pretrained_path:
+        notes.append(
+            "no pretrained_path: the policy is trained from scratch and chunk_size "
+            "is LeRobot's default for this policy type; set policy.chunk_size to "
+            "record it here"
+        )
+    elif chunk_size is None:
         chunk_size = read_checkpoint_chunk_size(
             cfg.policy.pretrained_path, cfg.policy.revision
         )
@@ -162,8 +185,8 @@ def build_training_plan(
     device = resolve_device(cfg.policy.device)
     if device == "cpu":
         notes.append(
-            "no accelerator detected; SmolVLA fine-tuning on CPU is impractically "
-            "slow and is intended only as a smoke test"
+            f"no accelerator detected; {cfg.policy.type} training on CPU is "
+            "impractically slow and is intended only as a smoke test"
         )
 
     return SmolVLATrainingPlan(
@@ -277,21 +300,135 @@ def run_lerobot_training(
     return _run_with_lerobot(cfg, plan, sidecar, out_dir)
 
 
+def smolvla_elementwise_losses(policy, batch, *, noise=None, time=None):
+    """SmolVLA's ``(B, H, D)`` flow-matching loss before any reduction.
+
+    Mirrors ``SmolVLAPolicy.forward`` of lerobot 0.6.1 step for step up to the
+    point where it reduces: the same input preparation and ``model.forward``,
+    cropped to the real action dimensions, with out-of-episode steps zeroed.
+    Returns ``(losses, action_is_pad)``. The version pin matters:
+    ``tests/test_smolvla_parity.py`` checks on the real checkpoint that
+    all-ones step weights reproduce ``policy.forward`` exactly.
+    """
+    from lerobot.utils.constants import (
+        ACTION,
+        OBS_LANGUAGE_ATTENTION_MASK,
+        OBS_LANGUAGE_TOKENS,
+        OBS_STATE,
+    )
+
+    config = policy.config
+    if getattr(config, "adapt_to_pi_aloha", False):
+        batch[OBS_STATE] = policy._pi_aloha_decode_state(batch[OBS_STATE])
+        batch[ACTION] = policy._pi_aloha_encode_actions_inv(batch[ACTION])
+    images, img_masks = policy.prepare_images(batch)
+    state = policy.prepare_state(batch)
+    lang_tokens = batch[OBS_LANGUAGE_TOKENS]
+    lang_masks = batch[OBS_LANGUAGE_ATTENTION_MASK]
+    actions = policy.prepare_action(batch)
+    actions_is_pad = batch.get("action_is_pad")
+    losses = policy.model.forward(
+        images, img_masks, lang_tokens, lang_masks, state, actions, noise, time
+    )
+    losses = losses[:, :, : config.action_feature.shape[0]]
+    if actions_is_pad is not None:
+        losses = losses * (~actions_is_pad).unsqueeze(-1)
+    return losses, actions_is_pad
+
+
+def _make_processors(cfg: Config, policy, policy_cfg, dataset, device):
+    """Processors as lerobot 0.6.1's training script builds them for a fresh
+    fine-tune of a pretrained checkpoint: the checkpoint's pipeline, with the
+    (un)normaliser re-fitted to *this* dataset's features and statistics.
+
+    Loading the checkpoint pipeline as-is would normalise with the statistics
+    of the data ``smolvla_base`` was trained on (a 6-D arm), not this dataset.
+    """
+    from lerobot.policies.factory import make_pre_post_processors
+
+    stats = dataset.meta.stats
+    norm_map = policy.config.normalization_mapping
+    preprocessor_overrides = {
+        "device_processor": {"device": device.type},
+        "normalizer_processor": {
+            "features": {**policy.config.input_features, **policy.config.output_features},
+            "norm_map": norm_map,
+            "stats": stats,
+        },
+        "rename_observations_processor": {"rename_map": {}},
+    }
+    postprocessor_overrides = {
+        "unnormalizer_processor": {
+            "features": policy.config.output_features,
+            "norm_map": norm_map,
+            "stats": stats,
+        },
+    }
+    return make_pre_post_processors(
+        policy_cfg=policy_cfg,
+        pretrained_path=cfg.policy.pretrained_path,
+        pretrained_revision=cfg.policy.revision,
+        dataset_stats=stats,
+        preprocessor_overrides=preprocessor_overrides,
+        postprocessor_overrides=postprocessor_overrides,
+    )
+
+
+def _autocast_settings(policy_cfg, device):
+    """``(autocast dtype or None, needs GradScaler)`` following lerobot 0.6.1.
+
+    A policy config with a ``dtype`` field drives mixed precision from it;
+    otherwise ``use_amp`` enables torch's default autocast dtype for the
+    device. SmolVLA has no ``dtype`` field, so it trains in float32 unless
+    ``policy.use_amp`` is set.
+    """
+    import torch
+
+    if device.type == "cpu" and not hasattr(policy_cfg, "dtype"):
+        return None, False
+    dtype = None
+    if hasattr(policy_cfg, "dtype"):
+        dtype = {"bfloat16": torch.bfloat16, "float16": torch.float16}.get(
+            str(getattr(policy_cfg, "dtype"))
+        )
+    elif getattr(policy_cfg, "use_amp", False):
+        dtype = torch.get_autocast_dtype(device.type)
+    return dtype, dtype == torch.float16
+
+
 def _run_with_lerobot(
     cfg: Config,
     plan: SmolVLATrainingPlan,
     sidecar: ScoreSidecar | None,
     out_dir: Path,
 ) -> dict[str, Any]:
-    """The real fine-tuning loop. Only reached when torch and lerobot import."""
+    """The real fine-tuning loop. Only reached when torch and lerobot import.
+
+    Mirrors lerobot 0.6.1's ``lerobot_train`` for everything that changes the
+    optimisation: dataset-fitted processors, uint8 -> [0, 1] camera frames,
+    ``EpisodeAwareSampler``, the policy's own AdamW + cosine-with-warmup
+    presets, gradient clipping and mixed precision. Only the loss reduction
+    differs, and only when a weighter is installed.
+    """
+    from contextlib import nullcontext
+
     import torch
+    from lerobot.datasets import EpisodeAwareSampler
     from lerobot.datasets.factory import resolve_delta_timestamps
     from lerobot.datasets.lerobot_dataset import LeRobotDataset
-    from lerobot.policies.factory import make_policy, make_pre_post_processors
+    from lerobot.policies.factory import make_policy
+    from lerobot.utils.collate import lerobot_collate_fn
+
+    from ..weighting.loss import torch_step_weighted_loss, torch_weighted_per_sample_loss
+    from .policy_losses import elementwise_losses, per_sample_losses
+
     device = torch.device(plan.device)
     torch.manual_seed(cfg.train.seed)
 
     policy_cls_cfg = _make_policy_config(cfg)
+    if cfg.train.lr is not None:
+        # One knob for both presets, as `--policy.optimizer_lr` is in lerobot.
+        policy_cls_cfg.optimizer_lr = float(cfg.train.lr)
     dataset = LeRobotDataset(
         cfg.dataset.repo_id,
         root=cfg.dataset.root,
@@ -310,11 +447,7 @@ def _run_with_lerobot(
         )
 
     policy = make_policy(policy_cls_cfg, ds_meta=dataset.meta)
-    preprocessor, postprocessor = make_pre_post_processors(
-        policy_cls_cfg,
-        pretrained_path=cfg.policy.pretrained_path,
-        pretrained_revision=cfg.policy.revision,
-    )
+    preprocessor, postprocessor = _make_processors(cfg, policy, policy_cls_cfg, dataset, device)
     policy.to(device)
     policy.train()
 
@@ -322,23 +455,43 @@ def _run_with_lerobot(
         cfg, sidecar, chunk_size=plan.chunk_size, device=device
     ) if sidecar is not None else None
 
-    optimizer = torch.optim.AdamW(
-        [p for p in policy.parameters() if p.requires_grad],
-        lr=cfg.train.lr if cfg.train.lr is not None else policy_cls_cfg.optimizer_lr,
-        betas=tuple(policy_cls_cfg.optimizer_betas),
-        eps=policy_cls_cfg.optimizer_eps,
-        weight_decay=policy_cls_cfg.optimizer_weight_decay,
+    optimizer_cfg = policy_cls_cfg.get_optimizer_preset()
+    optimizer = optimizer_cfg.build(policy.get_optim_params())
+    # ACT has no scheduler preset (constant lr), as in lerobot_train.
+    scheduler_cfg = policy_cls_cfg.get_scheduler_preset()
+    lr_scheduler = (
+        scheduler_cfg.build(optimizer, cfg.train.steps) if scheduler_cfg is not None else None
+    )
+    grad_clip_norm = float(optimizer_cfg.grad_clip_norm)
+    amp_dtype, needs_scaler = _autocast_settings(policy_cls_cfg, device)
+    scaler = torch.amp.GradScaler(device.type) if needs_scaler else None
+
+    def autocast():
+        if amp_dtype is None:
+            return nullcontext()
+        return torch.autocast(device_type=device.type, dtype=amp_dtype)
+
+    sampler = EpisodeAwareSampler(
+        dataset.meta.episodes["dataset_from_index"],
+        dataset.meta.episodes["dataset_to_index"],
+        episode_indices_to_use=dataset.episodes,
+        drop_n_last_frames=getattr(policy_cls_cfg, "drop_n_last_frames", 0),
+        shuffle=True,
+        seed=cfg.train.seed,
+        absolute_to_relative_idx=dataset.absolute_to_relative_idx,
     )
     loader = torch.utils.data.DataLoader(
         dataset,
         batch_size=cfg.train.batch_size,
-        shuffle=True,
+        sampler=sampler,
+        shuffle=False,
         num_workers=cfg.train.num_workers,
         pin_memory=device.type == "cuda",
         drop_last=False,
+        collate_fn=lerobot_collate_fn if dataset.meta.has_language_columns else None,
     )
-
-    from ..weighting.loss import torch_weighted_per_sample_loss
+    camera_keys = list(dataset.meta.camera_keys)
+    trainable = [p for p in policy.parameters() if p.requires_grad]
 
     history: list[dict[str, Any]] = []
     step = 0
@@ -348,33 +501,55 @@ def _run_with_lerobot(
             if step >= cfg.train.steps:
                 done = True
                 break
-            processed = preprocessor(batch)
-            if weighter is None:
-                loss, loss_dict = policy.forward(processed)
-                weight_stats: dict[str, Any] = {"type": "uniform"}
-            else:
-                # The weighter needs the *raw* identity columns, which the
-                # preprocessor may drop or move to device.
-                weights, weight_stats = weighter.compute_batch_weights(batch)
-                per_sample, loss_dict = policy.forward(processed, reduction="none")
-                valid_steps = None
-                if processed.get("action_is_pad") is not None:
-                    valid_steps = (~processed["action_is_pad"]).sum(dim=1)
-                loss, info = torch_weighted_per_sample_loss(
-                    per_sample,
-                    weights,
-                    valid_steps=valid_steps,
-                    padding_normalization=cfg.weighting.padding_normalization,
-                )
-                weight_stats.update(info)
-
-            loss.backward()
-            grad_norm = torch.nn.utils.clip_grad_norm_(
-                [p for p in policy.parameters() if p.requires_grad],
-                policy_cls_cfg.optimizer_grad_clip_norm,
+            for cam_key in camera_keys:
+                if cam_key in batch and batch[cam_key].dtype == torch.uint8:
+                    batch[cam_key] = batch[cam_key].to(dtype=torch.float32) / 255.0
+            # The weighter needs the *raw* identity columns (frame_index),
+            # which the preprocessor drops.
+            weights, weight_stats = (
+                weighter.compute_batch_weights(batch) if weighter is not None else (None, {"type": "uniform"})
             )
-            optimizer.step()
+            processed = preprocessor(batch)
+            with autocast():
+                if weighter is None:
+                    loss, _ = policy.forward(processed)
+                elif weighter.per_step:
+                    terms = elementwise_losses(policy, processed)
+                    loss, info = torch_step_weighted_loss(
+                        terms.losses, weights, terms.action_is_pad
+                    )
+                    loss = terms.add_regularizer(loss)
+                    weight_stats.update(info)
+                    weight_stats.update(terms.info)
+                else:
+                    per_sample, valid_steps, terms = per_sample_losses(policy, processed)
+                    loss, info = torch_weighted_per_sample_loss(
+                        per_sample,
+                        weights,
+                        valid_steps=valid_steps,
+                        padding_normalization=cfg.weighting.padding_normalization,
+                    )
+                    if terms is not None:
+                        loss = terms.add_regularizer(loss)
+                        weight_stats.update(terms.info)
+                    weight_stats.update(info)
+
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.unscale_(optimizer)
+            else:
+                loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(
+                trainable, grad_clip_norm if grad_clip_norm > 0 else float("inf")
+            )
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
             optimizer.zero_grad(set_to_none=True)
+            if lr_scheduler is not None:
+                lr_scheduler.step()
             step += 1
 
             if step % max(1, cfg.train.log_freq) == 0 or step == 1:
@@ -382,10 +557,11 @@ def _run_with_lerobot(
                     "step": step,
                     "loss": float(loss.detach().item()),
                     "grad_norm": float(grad_norm),
+                    "lr": float(optimizer.param_groups[0]["lr"]),
                     **{
                         k: v
                         for k, v in weight_stats.items()
-                        if isinstance(v, (int, float, str))
+                        if isinstance(v, (int, float, str, bool))
                     },
                 }
                 history.append(record)
@@ -401,6 +577,18 @@ def _run_with_lerobot(
         "output_dir": str(out_dir),
         "checkpoint": str(final_dir),
         "history": history,
+        "optimisation": {
+            "optimizer": type(optimizer).__name__,
+            "peak_lr": float(policy_cls_cfg.optimizer_lr),
+            "scheduler": type(scheduler_cfg).__name__ if scheduler_cfg is not None else None,
+            "grad_clip_norm": grad_clip_norm,
+            "autocast_dtype": str(amp_dtype) if amp_dtype is not None else None,
+            "processors": (
+                "checkpoint pipeline, normaliser refit to dataset.meta.stats"
+                if cfg.policy.pretrained_path
+                else "fresh pipeline fitted to dataset.meta.stats"
+            ),
+        },
         "weighting": weighter.get_stats() if weighter is not None else {"type": "uniform"},
         "plan": plan.to_dict(),
     }

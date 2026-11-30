@@ -1,0 +1,31 @@
+# Cabinet training with ACT instead of SmolVLA.
+#
+# ACT has no pretrained policy checkpoint: it trains from scratch, with only its
+# ResNet18 backbone starting from ImageNet weights. It takes no language input,
+# which is fine for this single-task dataset.
+#
+# Weighting: the L1 action term is weighted (per step for `factorized`, per
+# sample otherwise); the CVAE KL term is added unweighted. With every weight 1
+# the loss equals ACTPolicy.forward exactly (tests/test_act_loss_adapter.py).
+defaults:
+  [../dataset/cabinet.yaml, ../weighting/combined.yaml, ../corruptions/default.yaml]
+policy:
+  type: act
+  pretrained_path: null
+  revision: null
+  # ACT's default is 100. 50 matches SmolVLA's horizon, so factorized weights
+  # cover the same 1 s of actions at 50 fps in both models.
+  chunk_size: 50
+  n_action_steps: 50
+train:
+  # Same budget as cabinet_smolvla.yaml for a like-for-like comparison.
+  # LeRobot's own default budget is 100k steps; ACT from scratch may need more.
+  steps: 30000
+  batch_size: 8
+  num_workers: 4
+  seed: 1000
+  output_dir: outputs/train/cabinet_act_combined
+  backend: lerobot
+eval:
+  seeds: [1000, 1001, 1002]
+  rollout_enabled: false

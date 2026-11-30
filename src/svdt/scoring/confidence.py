@@ -1,8 +1,34 @@
-"""Task-relevant perception confidence, calibration, and aggregation.
+"""Task-relevant perception confidence without manual labels.
 
-Raw model scores are not probabilities. This module fits calibration mappings
-on labelled validation episodes, applies them to observations with finite raw
-scores, and leaves missing raw scores unavailable instead of inventing a value.
+The project does not hand-label perception outcomes, so raw detector scores are
+not calibrated against a success criterion. Each raw score is instead mapped
+onto ``[0, 1]`` by a fixed, label-free and declared transform, then aggregated
+per transition:
+
+``reference_percentile`` (default)
+    ``q = clip(s / P_k(s_ref), 0, 1)``. The reference is the k-th percentile of
+    the same model/entity's scores on *clean, non-test* episodes -- the same
+    convention as the sharpness reference inside v_t. A score at or above the
+    dataset's typical good detection reads as 1.
+``identity``
+    ``q = clip(s, 0, 1)`` for scores that already live on ``[0, 1]``.
+
+q is therefore a *relative* confidence, not a probability of success. Its
+usefulness is judged label-free (:mod:`svdt.eval.confidence`): it should drop
+under injected perception corruptions, not under action-only ones, and it has
+to improve held-out training results.
+
+Observation outcomes
+--------------------
+``scored``
+    A raw score was available and normalised.
+``failure``
+    The model ran and found nothing (``missing_reason="not_detected"``). With
+    ``miss_policy="failure"`` (default) it counts as confidence 0: the model
+    provides none of that entity's information.
+``unavailable``
+    Nothing is known -- frame not sampled, model not run, no score, or no
+    reference to normalise against. Never replaced by a number.
 """
 
 from __future__ import annotations
@@ -19,6 +45,30 @@ import numpy as np
 
 from ..ids import TransitionID
 
+# Why an observation has no raw score. Only NOT_DETECTED is a model failure;
+# every other reason means "unknown".
+NOT_DETECTED = "not_detected"
+NOT_SAMPLED = "not_sampled"
+MODEL_NOT_RUN = "model_not_run"
+NO_OFFLINE_MASK = "no_offline_mask"
+NO_EVIDENCE = "no_evidence"
+SCORE_MISSING = "score_missing"
+SCORE_COLUMN_UNAVAILABLE = "score_column_unavailable"
+INSUFFICIENT_REFERENCE = "insufficient_reference"
+FAILURE_REASONS = frozenset({NOT_DETECTED})
+
+#: What ``evidence=False`` means for each segmentation backend. Only the
+#: prompted backend actually ran a model on the frame and came back empty.
+ABSENT_EVIDENCE_REASON = {
+    "prompted": NOT_DETECTED,
+    "mask_track": NO_OFFLINE_MASK,
+    "null": MODEL_NOT_RUN,
+}
+
+NORMALIZATIONS = ("reference_percentile", "identity")
+MISS_POLICIES = ("failure", "unavailable")
+CAMERA_AGGREGATIONS = ("maximum", "mean", "minimum")
+
 
 @dataclass
 class PerceptionObservation:
@@ -33,12 +83,12 @@ class PerceptionObservation:
     model_version: str
     condition_id: str = "clean"
     severity: str = ""
-    quality_label: bool | None = None
-    label_source: str = ""
     available: bool = True
     missing_reason: str = ""
-    calibrated_confidence: float | None = None
-    calibrator_id: str = ""
+    #: ``scored`` | ``failure`` | ``unavailable``; empty before normalisation.
+    outcome: str = ""
+    normalized_confidence: float | None = None
+    normalizer_id: str = ""
     split: str = ""
     timestamp: float | None = None
     fps: float | None = None
@@ -53,187 +103,162 @@ class PerceptionObservation:
             self.raw_confidence = None
         if self.raw_confidence is None:
             self.available = False
-            self.missing_reason = self.missing_reason or "raw_confidence_missing"
-            self.calibrated_confidence = None
+            self.missing_reason = self.missing_reason or SCORE_MISSING
+            self.normalized_confidence = None
 
     @property
-    def calibration_group(self) -> tuple[str, str, str, str]:
-        return (self.model_id, self.model_version, self.output_type, self.raw_score_type)
+    def normalization_group(self) -> tuple[str, str, str, str, str]:
+        """Scores are only comparable within one model, score type and entity."""
+        return (
+            self.model_id,
+            self.model_version,
+            self.output_type,
+            self.raw_score_type,
+            self.entity_id,
+        )
 
 
 @dataclass
-class Calibrator:
+class ScoreNormalizer:
     method: str
-    group: tuple[str, str, str, str]
-    n_samples: int
-    n_positive: int
-    n_negative: int
-    parameters: dict[str, Any]
-    calibrator_id: str
+    group: tuple[str, ...]
+    percentile: float | None
+    reference: float | None
+    n_reference: int
+    normalizer_id: str
 
-    def predict(self, values: np.ndarray) -> np.ndarray:
-        x = np.asarray(values, dtype=np.float64)
-        if self.method == "platt":
-            mean = float(self.parameters["mean"])
-            scale = float(self.parameters["scale"])
-            z = float(self.parameters["intercept"]) + float(self.parameters["slope"]) * ((x - mean) / scale)
-            return 1.0 / (1.0 + np.exp(-np.clip(z, -60.0, 60.0)))
-        if self.method == "isotonic":
-            return np.interp(
-                x,
-                np.asarray(self.parameters["x"], dtype=np.float64),
-                np.asarray(self.parameters["y"], dtype=np.float64),
-                left=float(self.parameters["y"][0]),
-                right=float(self.parameters["y"][-1]),
-            )
-        raise ValueError(f"unknown calibrator method {self.method!r}")
+    def apply(self, value: float) -> float:
+        x = float(value)
+        if self.method == "identity":
+            return float(np.clip(x, 0.0, 1.0))
+        if self.method == "reference_percentile":
+            assert self.reference is not None and self.reference > 0
+            return float(np.clip(x / self.reference, 0.0, 1.0))
+        raise ValueError(f"unknown normalization {self.method!r}")
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def _sigmoid(z: np.ndarray) -> np.ndarray:
-    return 1.0 / (1.0 + np.exp(-np.clip(z, -60.0, 60.0)))
+def _normalizer_id(payload: Mapping[str, Any]) -> str:
+    text = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return f"{payload['method']}:{hashlib.sha256(text.encode()).hexdigest()[:16]}"
 
 
-def _fit_platt(x: np.ndarray, y: np.ndarray) -> dict[str, float]:
-    mean = float(x.mean())
-    scale = float(x.std()) or 1.0
-    z = (x - mean) / scale
-    # Newton updates for binary logistic regression with a small L2 penalty.
-    design = np.column_stack([np.ones(len(z)), z])
-    beta = np.array([0.0, 1.0], dtype=np.float64)
-    for _ in range(100):
-        p = _sigmoid(design @ beta)
-        grad = design.T @ (p - y) + np.array([0.0, 1e-6 * beta[1]])
-        weights = np.maximum(p * (1.0 - p), 1e-8)
-        hessian = design.T @ (design * weights[:, None])
-        hessian[1, 1] += 1e-6
-        step = np.linalg.solve(hessian, grad)
-        beta -= step
-        if float(np.linalg.norm(step)) < 1e-8:
-            break
-    return {"mean": mean, "scale": scale, "intercept": float(beta[0]), "slope": float(beta[1])}
-
-
-def _fit_isotonic(x: np.ndarray, y: np.ndarray) -> dict[str, list[float]]:
-    order = np.argsort(x, kind="mergesort")
-    xs, ys = x[order], y[order]
-    unique, inverse = np.unique(xs, return_inverse=True)
-    sums = np.bincount(inverse, weights=ys)
-    counts = np.bincount(inverse).astype(np.float64)
-    blocks: list[list[float]] = []  # start, end, positives, count
-    for i, (s, c) in enumerate(zip(sums, counts)):
-        blocks.append([float(i), float(i), float(s), float(c)])
-        while len(blocks) >= 2:
-            a, b = blocks[-2], blocks[-1]
-            if a[2] / a[3] <= b[2] / b[3]:
-                break
-            blocks[-2:] = [[a[0], b[1], a[2] + b[2], a[3] + b[3]]]
-    fitted = np.empty(len(unique), dtype=np.float64)
-    for start, end, positive, count in blocks:
-        fitted[int(start) : int(end) + 1] = positive / count
-    return {"x": unique.tolist(), "y": np.clip(fitted, 0.0, 1.0).tolist()}
-
-
-def fit_calibrators(
+def fit_normalizers(
     observations: Sequence[PerceptionObservation],
     *,
-    validation_episodes: set[int],
-    method: str = "platt",
-    min_samples: int = 20,
-    min_per_class: int = 2,
-) -> dict[tuple[str, str, str, str], Calibrator]:
-    """Fit one calibrator per model/version/output/score semantics group.
+    reference_episodes: Iterable[int],
+    method: str = "reference_percentile",
+    percentile: float = 90.0,
+    min_reference_samples: int = 20,
+) -> dict[tuple[str, ...], ScoreNormalizer]:
+    """One label-free normaliser per model/score-type/entity group.
 
-    Only labelled, available observations from validation episodes are used.
+    The reference uses only finite raw scores from ``reference_episodes``
+    (train + validation, never test) of the clean recording, so neither test
+    data nor injected corruptions move the scale. A group with fewer than
+    ``min_reference_samples`` reference scores gets no normaliser; its rows
+    become unavailable rather than being scaled by a guess.
     """
-    if method not in {"platt", "isotonic"}:
-        raise ValueError("calibration method must be 'platt' or 'isotonic'")
-    groups: dict[tuple[str, str, str, str], list[PerceptionObservation]] = {}
+    if method not in NORMALIZATIONS:
+        raise ValueError(f"normalization must be one of {NORMALIZATIONS}, got {method!r}")
+    if not 0.0 < float(percentile) <= 100.0:
+        raise ValueError("reference percentile must lie in (0, 100]")
+    reference_set = {int(e) for e in reference_episodes}
+    groups: dict[tuple[str, ...], list[float]] = {}
+    seen: set[tuple[str, ...]] = set()
     for row in observations:
-        episode = TransitionID.parse(row.key).episode_index
-        if episode in validation_episodes and row.available and row.raw_confidence is not None and row.quality_label is not None:
-            groups.setdefault(row.calibration_group, []).append(row)
-
-    fitted: dict[tuple[str, str, str, str], Calibrator] = {}
-    for group, rows in groups.items():
-        x = np.asarray([r.raw_confidence for r in rows], dtype=np.float64)
-        y = np.asarray([bool(r.quality_label) for r in rows], dtype=np.float64)
-        positives, negatives = int(y.sum()), int((1 - y).sum())
-        if len(rows) < min_samples or min(positives, negatives) < min_per_class:
+        seen.add(row.normalization_group)
+        if row.raw_confidence is None or row.condition_id != "clean":
             continue
-        params = _fit_platt(x, y) if method == "platt" else _fit_isotonic(x, y)
-        group_text = "|".join(group)
-        identity = json.dumps(
-            {"group": group, "method": method, "n": len(rows), "params": params},
-            sort_keys=True,
-            separators=(",", ":"),
+        if TransitionID.parse(row.key).episode_index not in reference_set:
+            continue
+        groups.setdefault(row.normalization_group, []).append(float(row.raw_confidence))
+
+    fitted: dict[tuple[str, ...], ScoreNormalizer] = {}
+    for group in sorted(seen):
+        values = np.asarray(groups.get(group, []), dtype=np.float64)
+        if method == "identity":
+            payload = {"method": method, "group": group}
+            fitted[group] = ScoreNormalizer(
+                method, group, None, None, int(values.size), _normalizer_id(payload)
+            )
+            continue
+        if values.size < max(int(min_reference_samples), 1):
+            continue
+        reference = float(np.percentile(values, float(percentile)))
+        if not math.isfinite(reference) or reference <= 1e-12:
+            continue
+        payload = {
+            "method": method,
+            "group": group,
+            "percentile": float(percentile),
+            "reference": round(reference, 9),
+            "n": int(values.size),
+        }
+        fitted[group] = ScoreNormalizer(
+            method, group, float(percentile), reference, int(values.size), _normalizer_id(payload)
         )
-        cal_id = f"{method}:{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
-        fitted[group] = Calibrator(method, group, len(rows), positives, negatives, params, cal_id)
     return fitted
 
 
-def apply_calibrators(
+def apply_normalizers(
     observations: Sequence[PerceptionObservation],
-    calibrators: Mapping[tuple[str, str, str, str], Calibrator],
+    normalizers: Mapping[tuple[str, ...], ScoreNormalizer],
     *,
     episode_splits: Mapping[int, str],
+    miss_policy: str = "failure",
 ) -> list[PerceptionObservation]:
-    """Apply fitted mappings; missing raw scores remain excluded and null."""
-    output: list[PerceptionObservation] = []
-    for row in observations:
-        episode = TransitionID.parse(row.key).episode_index
-        row.split = episode_splits.get(episode, "unassigned")
-        row.calibrated_confidence = None
-        cal = calibrators.get(row.calibration_group)
-        if row.raw_confidence is None or not row.available:
-            row.available = False
-            row.missing_reason = row.missing_reason or (
-                "raw_confidence_missing" if row.raw_confidence is None else "prediction_unavailable"
-            )
-        elif cal is None:
-            row.available = False
-            row.missing_reason = "no_validation_calibrator"
-        else:
-            row.calibrated_confidence = float(cal.predict(np.array([row.raw_confidence]))[0])
-            row.calibrator_id = cal.calibrator_id
-            row.available = True
-            row.missing_reason = ""
-        output.append(row)
-    return output
-
-
-def load_observations_csv(
-    predictions_path: str | Path, labels_path: str | Path | None = None
-) -> list[PerceptionObservation]:
-    """Load model predictions and optional success labels from CSV files.
-
-    Prediction columns: key, entity_id, entity_role, output_type, camera_id,
-    raw_confidence, raw_score_type, model_id, model_version, condition_id,
-    severity, available, missing_reason. Labels are joined on key, entity_id,
-    output_type, and camera_id, and contain quality_label and label_source.
-    """
-    def rows(path: str | Path) -> list[dict[str, str]]:
-        with Path(path).open("r", newline="", encoding="utf-8-sig") as f:
-            return list(csv.DictReader(f))
-
-    label_map: dict[tuple[str, str, str, str], dict[str, str]] = {}
-    if labels_path:
-        for label in rows(labels_path):
-            key = (label["key"], label["entity_id"], label["output_type"], label.get("camera_id", ""))
-            label_map[key] = label
-
+    """Set each row's outcome and normalised confidence; never invent a score."""
+    if miss_policy not in MISS_POLICIES:
+        raise ValueError(f"miss_policy must be one of {MISS_POLICIES}, got {miss_policy!r}")
     out: list[PerceptionObservation] = []
-    for pred in rows(predictions_path):
-        match_key = (pred["key"], pred["entity_id"], pred["output_type"], pred.get("camera_id", ""))
-        label = label_map.get(match_key, {})
-        raw_text = pred.get("raw_confidence", "").strip()
-        raw = float(raw_text) if raw_text else None
-        success = label.get("quality_label", "").strip().lower()
-        if success and success not in {"1", "true", "yes", "0", "false", "no"}:
-            raise ValueError(f"invalid quality_label {success!r} for key {pred['key']}")
+    for row in observations:
+        row.split = episode_splits.get(TransitionID.parse(row.key).episode_index, "unassigned")
+        row.normalized_confidence = None
+        row.normalizer_id = ""
+        if row.raw_confidence is not None:
+            norm = normalizers.get(row.normalization_group)
+            if norm is None:
+                row.outcome, row.available = "unavailable", False
+                row.missing_reason = INSUFFICIENT_REFERENCE
+            else:
+                row.outcome, row.available, row.missing_reason = "scored", True, ""
+                row.normalized_confidence = norm.apply(row.raw_confidence)
+                row.normalizer_id = norm.normalizer_id
+        elif row.missing_reason in FAILURE_REASONS and miss_policy == "failure":
+            row.outcome, row.available = "failure", True
+            row.normalized_confidence = 0.0
+            row.normalizer_id = "miss_policy:failure"
+        else:
+            row.outcome, row.available = "unavailable", False
+        out.append(row)
+    return out
+
+
+def _bool(text: str | None, default: bool = True) -> bool:
+    if text is None or not str(text).strip():
+        return default
+    return str(text).strip().lower() not in {"0", "false", "no"}
+
+
+def load_predictions_csv(path: str | Path) -> list[PerceptionObservation]:
+    """Load instance-level model predictions; no labels are read.
+
+    Columns: key, entity_id, entity_role, output_type, camera_id,
+    raw_confidence, raw_score_type, model_id, model_version, condition_id,
+    severity, available, missing_reason, and optionally timestamp, fps, stride,
+    timestamp_source. A missed detection is a row with an empty
+    raw_confidence and ``missing_reason=not_detected``.
+    """
+    with Path(path).open("r", newline="", encoding="utf-8-sig") as f:
+        rows = list(csv.DictReader(f))
+    out: list[PerceptionObservation] = []
+    for pred in rows:
+        raw_text = (pred.get("raw_confidence") or "").strip()
+        available = _bool(pred.get("available"))
+        raw = float(raw_text) if raw_text and available else None
         out.append(
             PerceptionObservation(
                 key=pred["key"],
@@ -242,22 +267,25 @@ def load_observations_csv(
                 output_type=pred["output_type"],
                 camera_id=pred.get("camera_id", ""),
                 raw_confidence=raw,
-                raw_score_type=pred.get("raw_score_type", "backend_confidence"),
-                model_id=pred.get("model_id", "unknown"),
-                model_version=pred.get("model_version", "unknown"),
-                condition_id=pred.get("condition_id", "clean") or "clean",
+                raw_score_type=pred.get("raw_score_type") or "backend_confidence",
+                model_id=pred.get("model_id") or "unknown",
+                model_version=pred.get("model_version") or "unknown",
+                condition_id=pred.get("condition_id") or "clean",
                 severity=pred.get("severity", ""),
-                quality_label=(success in {"1", "true", "yes"}) if success else None,
-                label_source=label.get("label_source", ""),
-                available=pred.get("available", "true").strip().lower() not in {"0", "false", "no"},
+                available=available,
                 missing_reason=pred.get("missing_reason", ""),
-                timestamp=float(pred["timestamp"]) if pred.get("timestamp", "").strip() else None,
-                fps=float(pred["fps"]) if pred.get("fps", "").strip() else None,
-                stride=int(pred["stride"]) if pred.get("stride", "").strip() else None,
+                timestamp=float(pred["timestamp"]) if (pred.get("timestamp") or "").strip() else None,
+                fps=float(pred["fps"]) if (pred.get("fps") or "").strip() else None,
+                stride=int(pred["stride"]) if (pred.get("stride") or "").strip() else None,
                 timestamp_source=pred.get("timestamp_source", ""),
             )
         )
     return out
+
+
+def _segmentation_meta(sidecar_meta: Mapping[str, Any]) -> Mapping[str, Any]:
+    v_meta = sidecar_meta.get("v_meta") or {}
+    return v_meta.get("segmentation") or {} if isinstance(v_meta, Mapping) else {}
 
 
 def observations_from_score_sidecar(
@@ -270,59 +298,99 @@ def observations_from_score_sidecar(
     fps: float | None = None,
     stride: int | None = None,
 ) -> list[PerceptionObservation]:
-    """Build role/camera prediction rows from raw backend scores in a sidecar.
+    """Build entity/camera rows from the raw backend scores in a score sidecar.
 
-    This adapter preserves model scores only where the backend supplied them.
-    For instance-level outputs that the current role-based backend cannot
-    distinguish, provide a prediction CSV with explicit entity IDs instead.
+    An entity with a ``prompt`` reads that prompt's score
+    (``seg_prompt_score__<role>__<camera>__<i>``); otherwise the role's best
+    detection score (``seg_confidence__<role>__<camera>``). The per-camera
+    evidence column (-1 not sampled, 0 nothing found, 1 detected) decides why a
+    score is absent, so a strided frame, a model that never ran and a model
+    that ran and missed are kept apart.
     """
     specs = list(entities) or [
-        type("Entity", (), {"entity_id": r, "role": r, "output_type": "segmentation"})()
+        type("Entity", (), {"entity_id": r, "role": r, "output_type": "detection", "prompt": None})()
         for r in ("object", "gripper")
     ]
-    roles = [str(spec.role) for spec in specs]
-    if len(roles) != len(set(roles)):
+    seg_meta = _segmentation_meta(getattr(sidecar, "meta", {}) or {})
+    backend = str(seg_meta.get("backend", ""))
+    absent_reason = ABSENT_EVIDENCE_REASON.get(backend, NO_EVIDENCE)
+    prompts: Mapping[str, Sequence[str]] = seg_meta.get("prompts") or {}
+
+    sources = [(str(s.role), getattr(s, "prompt", None) or None) for s in specs]
+    if len(sources) != len(set(sources)):
         raise ValueError(
-            "sidecar role scores cannot identify multiple entities with the same role; "
-            "supply --predictions CSV with one row per entity"
+            "two perception entities read the same role/prompt score; give each "
+            "entity its own prompt or supply --predictions with one row per entity"
         )
+
+    keys = [str(k) for k in sidecar.keys]
+    identities = [TransitionID.parse(k) for k in keys]
+    conditions = [
+        (i.dataset_id.split("__", 1)[1] if "__" in i.dataset_id else "clean") for i in identities
+    ]
     rows: list[PerceptionObservation] = []
     for spec in specs:
+        role = str(spec.role)
+        prompt = getattr(spec, "prompt", None) or None
+        if prompt is not None:
+            role_prompts = list(prompts.get(role, []))
+            if prompt not in role_prompts:
+                raise ValueError(
+                    f"entity {spec.entity_id!r}: prompt {prompt!r} is not among the "
+                    f"backend prompts recorded for role {role!r}: {role_prompts}"
+                )
+            p_index = role_prompts.index(prompt)
         for camera in cameras:
-            raw = sidecar.raw.get(f"seg_confidence__{spec.role}__{camera}")
-            for index, key in enumerate(sidecar.keys):
-                identity = TransitionID.parse(str(key))
-                variant = identity.dataset_id.split("__", 1)
-                condition = variant[1] if len(variant) == 2 else "clean"
-                value = raw[index] if raw is not None and index < len(raw) else np.nan
-                val = float(value) if np.isfinite(value) else None
+            column = (
+                f"seg_prompt_score__{role}__{camera}__{p_index}"
+                if prompt is not None
+                else f"seg_confidence__{role}__{camera}"
+            )
+            raw = sidecar.raw.get(column)
+            evidence = sidecar.raw.get(f"seg_evidence__{role}__{camera}")
+            for index, key in enumerate(keys):
+                ev = int(evidence[index]) if evidence is not None else None
+                value = float(raw[index]) if raw is not None else float("nan")
+                score = value if math.isfinite(value) else None
+                if ev == -1:
+                    reason = NOT_SAMPLED
+                elif raw is None:
+                    reason = SCORE_COLUMN_UNAVAILABLE
+                elif score is not None:
+                    reason = ""
+                elif ev == 0:
+                    reason = absent_reason
+                elif ev == 1 and prompt is not None and backend == "prompted":
+                    reason = NOT_DETECTED  # the role was found, this entity was not
+                else:
+                    reason = SCORE_MISSING
+                identity = identities[index]
                 rows.append(
                     PerceptionObservation(
-                        key=str(key),
+                        key=key,
                         entity_id=str(spec.entity_id),
-                        entity_role=str(spec.role),
+                        entity_role=role,
                         output_type=str(spec.output_type),
                         camera_id=str(camera),
-                        raw_confidence=val,
-                        raw_score_type="backend_confidence",
+                        raw_confidence=score if ev != -1 else None,
+                        raw_score_type="prompt_score" if prompt is not None else "backend_confidence",
                         model_id=model_id,
                         model_version=model_version,
-                        condition_id=condition,
+                        condition_id=conditions[index],
                         timestamp=(identity.frame_index / fps if fps and fps > 0 else None),
                         fps=fps,
                         stride=stride,
                         timestamp_source=("frame_index/fps" if fps and fps > 0 else ""),
-                        missing_reason=(
-                            "score_column_unavailable" if raw is None else
-                            "raw_confidence_missing" if val is None else ""
-                        ),
+                        missing_reason=reason,
                     )
                 )
     return rows
 
 
 def write_observations(path: str | Path, observations: Sequence[PerceptionObservation]) -> None:
-    with Path(path).open("w", encoding="utf-8") as f:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8") as f:
         for row in observations:
             f.write(json.dumps(asdict(row), ensure_ascii=False, allow_nan=False) + "\n")
 
@@ -332,8 +400,7 @@ def read_observations(path: str | Path) -> list[PerceptionObservation]:
     with Path(path).open("r", encoding="utf-8") as f:
         for line in f:
             if line.strip():
-                data = json.loads(line)
-                out.append(PerceptionObservation(**data))
+                out.append(PerceptionObservation(**json.loads(line)))
     return out
 
 
@@ -342,18 +409,21 @@ def aggregate_by_transition(
     *,
     entity_weights: Mapping[str, float] | None = None,
     critical_entities: Iterable[str] = (),
-    camera_aggregation: str = "mean",
+    camera_aggregation: str = "maximum",
     expected_entities: Iterable[str] = (),
 ) -> dict[str, float]:
-    """Aggregate calibrated values with explicit missing and camera handling.
+    """Frame-level q from entity/camera confidences.
 
-    A missing raw score never contributes zero. Non-critical missing entities
-    are omitted and weights renormalized; a missing critical entity makes the
-    frame aggregate unavailable. Critical scores cap the aggregate so they
-    cannot be masked by another entity's high score.
+    Cameras are combined per entity (default ``maximum``: an entity is
+    perceived if any camera perceives it; per-camera values stay in the
+    observation file). Entities are combined by an importance-weighted
+    geometric mean. An unavailable non-critical entity is left out and the
+    weights renormalised; an unavailable critical entity makes the frame
+    unavailable, and a critical entity's value caps the frame so another
+    entity's high score cannot mask it.
     """
-    if camera_aggregation not in {"mean", "minimum", "maximum"}:
-        raise ValueError("camera_aggregation must be mean, minimum, or maximum")
+    if camera_aggregation not in CAMERA_AGGREGATIONS:
+        raise ValueError(f"camera_aggregation must be one of {CAMERA_AGGREGATIONS}")
     weights = dict(entity_weights or {})
     critical = set(critical_entities)
     expected_configured = set(expected_entities)
@@ -361,16 +431,19 @@ def aggregate_by_transition(
     expected: dict[str, set[str]] = {}
     for row in observations:
         expected.setdefault(row.key, set()).add(row.entity_id)
-        if row.available and row.calibrated_confidence is not None:
-            grouped.setdefault(row.key, {}).setdefault(row.entity_id, []).append(float(row.calibrated_confidence))
+        if row.available and row.normalized_confidence is not None:
+            grouped.setdefault(row.key, {}).setdefault(row.entity_id, []).append(
+                float(row.normalized_confidence)
+            )
 
+    reduce = {"maximum": np.max, "mean": np.mean, "minimum": np.min}[camera_aggregation]
     output: dict[str, float] = {}
     for key, entities in expected.items():
-        entities |= expected_configured
-        values: dict[str, float] = {}
-        for entity, cameras in grouped.get(key, {}).items():
-            arr = np.asarray(cameras, dtype=np.float64)
-            values[entity] = float(arr.mean() if camera_aggregation == "mean" else arr.min() if camera_aggregation == "minimum" else arr.max())
+        entities = entities | expected_configured
+        values = {
+            entity: float(reduce(np.asarray(cams, dtype=np.float64)))
+            for entity, cams in grouped.get(key, {}).items()
+        }
         if critical & (entities - set(values)):
             output[key] = float("nan")
             continue
@@ -386,4 +459,59 @@ def aggregate_by_transition(
         output[key] = geo
     return output
 
-\n
+
+def sampled_keys(observations: Sequence[PerceptionObservation]) -> set[str]:
+    """Transitions whose frame the perception model actually looked at."""
+    return {row.key for row in observations if row.missing_reason != NOT_SAMPLED}
+
+
+def align_unsampled(
+    keys: Sequence[str],
+    scores: Mapping[str, float],
+    *,
+    sampled: set[str],
+    max_frames: int,
+) -> tuple[dict[str, float], dict[str, int]]:
+    """Give each unsampled transition the score of its nearest sampled frame.
+
+    Frames are matched within the same dataset variant and episode and at most
+    ``max_frames`` apart (ties go to the earlier frame). Returns the filled
+    scores and, for every borrowed value, the frame it came from, so the
+    sidecar can flag aligned values instead of passing them off as measured.
+    """
+    filled = {k: v for k, v in scores.items()}
+    sources: dict[str, int] = {}
+    if max_frames <= 0:
+        return filled, sources
+    by_episode: dict[tuple[str, int], list[tuple[int, str]]] = {}
+    for key in sampled:
+        if key not in scores:
+            continue
+        ident = TransitionID.parse(key)
+        by_episode.setdefault((ident.dataset_id, ident.episode_index), []).append(
+            (ident.frame_index, key)
+        )
+    index = {
+        group: (np.asarray([f for f, _ in sorted(items)]), [k for _, k in sorted(items)])
+        for group, items in by_episode.items()
+    }
+    for key in keys:
+        key = str(key)
+        if key in sampled:
+            continue
+        ident = TransitionID.parse(key)
+        found = index.get((ident.dataset_id, ident.episode_index))
+        if found is None:
+            continue
+        frames, frame_keys = found
+        pos = int(np.searchsorted(frames, ident.frame_index))
+        candidates = [p for p in (pos - 1, pos) if 0 <= p < len(frames)]
+        best = min(candidates, key=lambda p: (abs(int(frames[p]) - ident.frame_index), frames[p]))
+        if abs(int(frames[best]) - ident.frame_index) > max_frames:
+            continue
+        value = scores.get(frame_keys[best])
+        if value is None or not math.isfinite(value):
+            continue
+        filled[key] = float(value)
+        sources[key] = int(frames[best])
+    return filled, sources

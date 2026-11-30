@@ -29,7 +29,7 @@ from ..env_info import collect
 from ..io_utils import ensure_dir, write_json
 from ..ids import make_keys
 from ..scoring.sidecar import ScoreSidecar
-from ..weighting.loss import uniform_chunk_loss, weighted_chunk_loss
+from ..weighting.loss import step_weighted_chunk_loss, uniform_chunk_loss, weighted_chunk_loss
 from ..weighting.sample_weighter import TrustSampleWeighter
 
 
@@ -166,12 +166,22 @@ class ReferenceTrainer:
         x = self.features(batch.state)
         y = batch.action.reshape(len(batch.action), -1)
         valid = (~batch.action_is_pad).astype(np.float64)
-        # Row weight: the sample weight, zeroed where the chunk is all padding.
-        w = (
-            np.ones(len(x))
-            if weights is None
-            else np.asarray(weights, dtype=np.float64).reshape(-1)
+        step_weights = (
+            np.asarray(weights, dtype=np.float64)
+            if weights is not None and np.ndim(weights) == 2
+            else None
         )
+        # Row weight: the sample weight, zeroed where the chunk is all padding.
+        # Per-step (factorized) weights enter the closed-form ridge update as
+        # each row's mean over its valid steps; the reported loss below is the
+        # exact step-weighted objective.
+        if step_weights is not None:
+            counts = valid.sum(axis=1)
+            w = (step_weights * valid).sum(axis=1) / np.maximum(counts, 1.0)
+        elif weights is None:
+            w = np.ones(len(x))
+        else:
+            w = np.asarray(weights, dtype=np.float64).reshape(-1)
         w = np.where(valid.sum(axis=1) > 0, w, 0.0)
 
         # Closed-form weighted ridge solution, blended in at `lr` so the loss
@@ -188,6 +198,10 @@ class ReferenceTrainer:
         pred = self.predict(batch.state)
         if weights is None:
             breakdown = uniform_chunk_loss(pred, batch.action, batch.action_is_pad)
+        elif step_weights is not None:
+            breakdown = step_weighted_chunk_loss(
+                pred, batch.action, step_weights, batch.action_is_pad
+            )
         else:
             breakdown = weighted_chunk_loss(
                 pred,

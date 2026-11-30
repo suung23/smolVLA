@@ -295,6 +295,53 @@ def weighted_chunk_loss(
     )
 
 
+def step_weighted_chunk_loss(
+    pred: np.ndarray,
+    target: np.ndarray,
+    step_weights: np.ndarray,
+    pad_mask: np.ndarray | None = None,
+    *,
+    kind: str = "l2",
+    eps: float = EPS,
+    eps_mode: str = "guard",
+) -> LossBreakdown:
+    r"""Per-step weighted chunk loss, the numpy reference.
+
+    .. math::
+
+       L = \frac{\sum_{i,k} w_{ik} m_{ik} \sum_d \ell_{ikd}}{A \sum_{i,k} w_{ik} m_{ik}}
+
+    with ``m`` the non-padding mask. Element-pooled, so all-ones weights give
+    *exactly* LeRobot's unweighted ``reduction="mean"`` loss (``uniform_chunk_loss``).
+    """
+    p, t, valid = _check_shapes(pred, target, pad_mask)
+    w = np.asarray(step_weights, dtype=np.float64)
+    if w.shape != p.shape[:2]:
+        raise ValueError(f"step_weights must be (B, H) = {p.shape[:2]}, got {w.shape}")
+    if np.any(w < 0):
+        raise ValueError("step weights must be non-negative")
+    eff = w * valid
+    elementwise = per_element_loss(p, t, kind=kind)
+    action_dim = p.shape[2]
+    total = float(eff.sum() * action_dim)
+    # Same summation order as uniform_chunk_loss, so all-ones weights match it
+    # bit for bit rather than to rounding.
+    loss = float((elementwise * eff[..., None]).sum() / _denominator(total, eps, eps_mode))
+    per_sample, valid_steps = per_sample_losses(p, t, pad_mask, kind=kind)
+    sample_mass = eff.sum(axis=1)
+    return LossBreakdown(
+        loss=loss,
+        per_sample_loss=per_sample,
+        sample_weights=sample_mass,
+        valid_steps=valid_steps,
+        weight_sum=float(eff.sum()),
+        n_samples=int(p.shape[0]),
+        n_contributing=int((sample_mass > 0).sum()),
+        n_valid_elements=int(valid.sum() * action_dim),
+        meta={"mode": "step_weighted", "loss_kind": kind, "eps": eps, "eps_mode": eps_mode},
+    )
+
+
 # --------------------------------------------------------------------------- #
 # torch mirror
 # --------------------------------------------------------------------------- #
@@ -413,3 +460,50 @@ def torch_uniform_chunk_loss(pred, target, pad_mask=None, *, kind: str = "l2"):
     masked = elementwise * valid.unsqueeze(-1)
     n_valid = (valid.sum() * pred.shape[2]).clamp_min(1)
     return masked.sum() / n_valid
+
+
+def torch_step_weighted_loss(
+    elementwise_losses,
+    step_weights,
+    action_is_pad=None,
+    *,
+    eps: float = EPS,
+    eps_mode: str = "guard",
+):
+    """Torch twin of :func:`step_weighted_chunk_loss` on SmolVLA's (B, H, D) losses.
+
+    ``elementwise_losses`` is what ``SmolVLAPolicy.forward`` computes before it
+    reduces: squared flow-matching error cropped to the real action dims (see
+    :func:`svdt.train.smolvla.smolvla_elementwise_losses`). With all-ones
+    ``step_weights`` the result equals ``policy.forward(batch)`` (reduction
+    "mean") for the same noise and time.
+    """
+    import torch
+
+    losses = elementwise_losses
+    if losses.dim() != 3:
+        raise ValueError(f"expected (B, H, D) losses, got {tuple(losses.shape)}")
+    w = torch.as_tensor(step_weights).to(dtype=losses.dtype, device=losses.device)
+    if tuple(w.shape) != tuple(losses.shape[:2]):
+        raise ValueError(
+            f"step weights {tuple(w.shape)} must match the loss's (B, H) {tuple(losses.shape[:2])}"
+        )
+    if bool((w < 0).any()):
+        raise ValueError("step weights must be non-negative")
+    if action_is_pad is not None:
+        w = w * (~action_is_pad.to(device=losses.device, dtype=torch.bool)).to(w.dtype)
+    total = w.sum() * losses.shape[-1]
+    if eps_mode == "guard":
+        denom = torch.clamp(total, min=eps)
+    elif eps_mode == "lerobot":
+        denom = total + eps
+    else:
+        raise ValueError(f"unknown eps_mode {eps_mode!r}; expected one of {EPS_MODES}")
+    loss = (losses * w.unsqueeze(-1)).sum() / denom
+    return loss, {
+        "weight_sum": float(w.sum().detach().item()),
+        "n_contributing_samples": int((w.sum(dim=1) > 0).sum().item()),
+        "mode": "step_weighted",
+        "eps": eps,
+        "eps_mode": eps_mode,
+    }

@@ -1,0 +1,12 @@
+# Legacy v_t, kept only to reproduce the earlier visibility baseline:
+#   v_t = 0.30*q_object + 0.25*q_gripper + 0.20*q_segmentation + 0.25*q_image
+# q_segmentation is the segmentation backend's raw score, i.e.
+# model confidence mixed into data quality. Weighting refuses to combine a v_t
+# scored with this file and q_perception, since both read the same scores.
+#
+#   svdt score -c configs/dataset/cabinet.yaml -c configs/visibility/legacy_seg_confidence.yaml
+visibility:
+  lambda_object: 0.30
+  lambda_gripper: 0.25
+  lambda_segmentation: 0.20
+  lambda_image_quality: 0.25

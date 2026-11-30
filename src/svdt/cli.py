@@ -566,7 +566,7 @@ def cmd_score(args: argparse.Namespace) -> int:
 
 def cmd_weights(args: argparse.Namespace) -> int:
     from .scoring.sidecar import load_sidecar
-    from .weighting.weights import compute_weights, weight_report
+    from .weighting.weights import compute_weights, v_model_score_terms, weight_report
 
     cfg = _load(args)
     sidecar = load_sidecar(cfg.paths.sidecar_root, args.sidecar_id or cfg.dataset.name)
@@ -576,6 +576,7 @@ def cmd_weights(args: argparse.Namespace) -> int:
         v=sidecar.v,
         c=sidecar.c,
         q_perception=sidecar.q_perception,
+        v_model_score_terms=v_model_score_terms(sidecar.meta),
     )
     report = weight_report(result)
     payload = {
@@ -601,136 +602,132 @@ def cmd_weights(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_calibrate_confidence(args: argparse.Namespace) -> int:
+def cmd_confidence_score(args: argparse.Namespace) -> int:
+    """Label-free q_perception: normalise raw scores, aggregate, attach."""
     from .data.splits import load_split
-    from .eval.confidence import evaluate_test_confidence, write_reliability_svg
+    from .eval.confidence import confidence_report
     from .scoring.confidence import (
         aggregate_by_transition,
-        apply_calibrators,
-        fit_calibrators,
-        load_observations_csv,
+        align_unsampled,
+        apply_normalizers,
+        fit_normalizers,
+        load_predictions_csv,
         observations_from_score_sidecar,
+        sampled_keys,
         write_observations,
     )
-    from .scoring.sidecar import (
-        attach_perception_scores,
-        load_sidecar,
-        save_sidecar,
-    )
+    from .scoring.sidecar import attach_perception_scores, load_sidecar, save_sidecar
 
     cfg = _load(args)
+    conf = cfg.confidence
     base = load_sidecar(cfg.paths.sidecar_root, args.sidecar_id or cfg.dataset.name)
     split = load_split(cfg.paths.manifest_dir, cfg.dataset.name)
+    stride = int(base.meta.get("stride", 1) or 1)
     prediction_path = Path(args.predictions) if args.predictions else _dataset_path(
-        cfg.confidence.predictions_path, cfg.dataset.name
+        conf.predictions_path, cfg.dataset.name
     )
     if args.predictions or prediction_path.exists():
-        label_path = Path(args.labels) if args.labels else _dataset_path(
-            cfg.confidence.labels_path, cfg.dataset.name
-        )
-        if not label_path.exists():
-            raise FileNotFoundError(f"label CSV not found: {label_path}")
-        observations = load_observations_csv(prediction_path, label_path)
+        observations = load_predictions_csv(prediction_path)
+        source = str(prediction_path)
     else:
+        seg_meta = base.meta.get("v_meta", {}).get("segmentation", {})
         observations = observations_from_score_sidecar(
             base,
             cameras=[camera.key for camera in cfg.dataset.cameras],
-            entities=cfg.confidence.entities,
-            model_id=args.model_id or (cfg.confidence.model_id if cfg.confidence.model_id != "unknown" else str(
-                base.meta.get("v_meta", {}).get("segmentation", {}).get(
-                    "segmenter",
-                    base.meta.get("v_meta", {}).get("segmentation", {}).get("backend", "unknown"),
-                )
-            )),
-            model_version=args.model_version or cfg.confidence.model_version,
+            entities=conf.entities,
+            model_id=args.model_id or (
+                conf.model_id if conf.model_id != "unknown"
+                else str(seg_meta.get("segmenter", seg_meta.get("backend", "unknown")))
+            ),
+            model_version=args.model_version or conf.model_version,
             fps=cfg.dataset.fps,
-            stride=int(base.meta.get("stride", 1)),
+            stride=stride,
         )
-        label_path = Path(args.labels) if args.labels else _dataset_path(
-            cfg.confidence.labels_path, cfg.dataset.name
-        )
-        if not label_path.exists():
-            raise FileNotFoundError(
-                f"label CSV not found: {label_path}. Provide reviewed quality_label values; "
-                "raw model scores are not treated as calibrated confidence."
-            )
-        # Join labels against the already extracted per-camera raw scores.
-        labels_only = load_observations_csv(label_path, label_path)
-        label_lookup = {
-            (r.key, r.entity_id, r.output_type, r.camera_id): r
-            for r in labels_only
-        }
-        for row in observations:
-            label = label_lookup.get((row.key, row.entity_id, row.output_type, row.camera_id))
-            if label is not None:
-                row.quality_label = label.quality_label
-                row.label_source = label.label_source
+        source = "score_sidecar"
 
-    validation = set(split.episodes("val"))
-    if not validation:
-        raise ValueError("confidence calibration requires validation episodes")
-    calibrators = fit_calibrators(
+    # The reference scale comes from train + validation episodes of the clean
+    # recording only; test episodes never shape the transform.
+    reference_episodes = sorted(set(split.episodes("train")) | set(split.episodes("val")))
+    if not reference_episodes:
+        raise ValueError("label-free normalisation needs train/validation episodes")
+    normalizers = fit_normalizers(
         observations,
-        validation_episodes=validation,
-        method=cfg.confidence.calibrator,
-        min_samples=cfg.confidence.min_samples,
-        min_per_class=cfg.confidence.min_per_class,
+        reference_episodes=reference_episodes,
+        method=conf.normalization,
+        percentile=conf.reference_percentile,
+        min_reference_samples=conf.min_reference_samples,
     )
     split_map = {int(ep): name for ep, name in split.assignment.items()}
-    observations = apply_calibrators(observations, calibrators, episode_splits=split_map)
+    observations = apply_normalizers(
+        observations, normalizers, episode_splits=split_map, miss_policy=conf.miss_policy
+    )
     observation_path = Path(args.out) if args.out else _dataset_path(
-        cfg.confidence.observations_path, cfg.dataset.name
+        conf.observations_path, cfg.dataset.name
     )
     write_observations(observation_path, observations)
 
-    entity_weights = {e.entity_id: e.importance for e in cfg.confidence.entities}
-    critical = [e.entity_id for e in cfg.confidence.entities if e.critical]
-    scores = aggregate_by_transition(
+    entity_weights = {e.entity_id: e.importance for e in conf.entities}
+    critical = [e.entity_id for e in conf.entities if e.critical]
+    measured = aggregate_by_transition(
         observations,
         entity_weights=entity_weights or None,
         critical_entities=critical,
-        camera_aggregation=cfg.confidence.camera_aggregation,
+        camera_aggregation=conf.camera_aggregation,
         expected_entities=entity_weights,
     )
-    cal_metadata = {
-        "method": cfg.confidence.calibrator,
-        "fit_split": "val",
-        "fit_episodes": sorted(validation),
-        "calibrators": [c.to_dict() for c in calibrators.values()],
-        "n_observations": len(observations),
-        "n_raw_missing": sum(r.raw_confidence is None for r in observations),
-        "n_calibrated": sum(r.calibrated_confidence is not None for r in observations),
-        "observation_path": str(observation_path),
-        "label_path": str(label_path),
-        "camera_aggregation": cfg.confidence.camera_aggregation,
-        "entity_specs": [e.__dict__ for e in cfg.confidence.entities],
-    }
-    cal_metadata["calibration_fingerprint"] = fingerprint(
-        {"base": base.meta.get("fingerprint"), "calibration": cal_metadata}
+    max_frames = (
+        conf.alignment_max_frames if conf.alignment_max_frames is not None else max(stride - 1, 0)
     )
-    attach_perception_scores(base, scores, metadata=cal_metadata)
+    scores, aligned_from = align_unsampled(
+        [str(k) for k in base.keys],
+        measured,
+        sampled=sampled_keys(observations),
+        max_frames=max_frames,
+    )
+    metadata = {
+        "labels_used": False,
+        "source": source,
+        "normalization": conf.normalization,
+        "reference_percentile": conf.reference_percentile,
+        "reference_split": ["train", "val"],
+        "reference_condition": "clean",
+        "normalizers": [n.to_dict() for n in normalizers.values()],
+        "miss_policy": conf.miss_policy,
+        "camera_aggregation": conf.camera_aggregation,
+        "stride": stride,
+        "alignment_max_frames": max_frames,
+        "n_aligned": len(aligned_from),
+        "n_observations": len(observations),
+        "outcomes": {
+            name: sum(r.outcome == name for r in observations)
+            for name in ("scored", "failure", "unavailable")
+        },
+        "observation_path": str(observation_path),
+        "entity_specs": [e.__dict__ for e in conf.entities],
+    }
+    metadata["confidence_fingerprint"] = fingerprint(
+        {"base": base.meta.get("fingerprint"), "confidence": metadata}
+    )
+    attach_perception_scores(base, scores, metadata=metadata, aligned_from=aligned_from)
     save_sidecar(
         base,
         cfg.paths.sidecar_root,
         input_fingerprint=str(base.meta.get("fingerprint", "")) or None,
     )
 
-    report = evaluate_test_confidence(observations)
-    report["calibrators_fitted"] = len(calibrators)
-    report["calibration_fit_split"] = "val"
-    report["raw_missing_policy"] = "exclude_from_calibrated_confidence; retain missing_reason"
+    report = confidence_report(observations, scores)
+    report["normalizers_fitted"] = len(normalizers)
     report_path = Path(cfg.eval.output_dir) / f"confidence__{cfg.dataset.name}.json"
     write_json(report_path, report)
-    diagram_path = Path(cfg.eval.output_dir) / f"confidence_reliability__{cfg.dataset.name}.svg"
-    write_reliability_svg(report, diagram_path)
     _emit({
-        "status": "ok" if calibrators else "no_calibrator_fitted",
-        "calibrators_fitted": len(calibrators),
+        "status": "ok" if normalizers else "no_normalizer_fitted",
+        "labels_used": False,
+        "normalizers_fitted": len(normalizers),
         "confidence_observations": str(observation_path),
-        "evaluation_report": str(report_path),
-        "reliability_diagram": str(diagram_path),
+        "report": str(report_path),
         "q_perception_available": int(np.isfinite(base.q_perception).sum()),
-        "n_raw_missing": cal_metadata["n_raw_missing"],
+        "q_perception_aligned": len(aligned_from),
+        "outcomes": metadata["outcomes"],
     })
     return 0
 
@@ -808,7 +805,7 @@ def cmd_train(args: argparse.Namespace) -> int:
 
 def cmd_eval(args: argparse.Namespace) -> int:
     from .eval.rollout import summarize_support
-    from .eval.confidence import evaluate_test_confidence
+    from .eval.confidence import confidence_report
     from .eval.score_eval import (
         component_contribution,
         evaluate_scores,
@@ -871,8 +868,13 @@ def cmd_eval(args: argparse.Namespace) -> int:
     if observations_path.exists():
         from .scoring.confidence import read_observations
 
-        payload["perception_confidence"] = evaluate_test_confidence(
-            read_observations(observations_path)
+        q_by_key = (
+            {str(k): float(q) for k, q in zip(sidecar.keys, sidecar.q_perception)}
+            if sidecar.q_perception is not None
+            else {}
+        )
+        payload["perception_confidence"] = confidence_report(
+            read_observations(observations_path), q_by_key
         )
 
     path = Path(cfg.eval.output_dir) / f"eval__{sidecar.dataset_id}.json"
@@ -1108,17 +1110,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_weights)
 
     p = sub.add_parser(
-        "confidence-calibrate",
-        help="calibrate raw perception scores on validation and evaluate held-out test",
+        "confidence-score",
+        help="label-free perception confidence q_perception from raw model scores",
     )
     _add_config_args(p)
     p.add_argument("--predictions", help="optional entity-level prediction CSV")
-    p.add_argument("--labels", help="reviewed labels CSV; defaults to confidence.labels_path")
     p.add_argument("--model-id", help="model ID for scores extracted from the score sidecar")
     p.add_argument("--model-version", help="model version for extracted scores")
     p.add_argument("--sidecar-id")
     p.add_argument("--out", help="observation JSONL output path")
-    p.set_defaults(func=cmd_calibrate_confidence)
+    p.set_defaults(func=cmd_confidence_score)
 
     p = sub.add_parser("train", help="fine-tune SmolVLA, or run the reference trainer")
     _add_config_args(p)

@@ -25,11 +25,35 @@ The five training conditions all come out of this one function:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
 from ..config import WeightingConfig
+
+
+def v_model_score_terms(sidecar_meta: Mapping[str, Any]) -> list[str]:
+    """Model-score terms mixed into a sidecar's ``v_t``; empty for data-only v_t.
+
+    Reads ``v_meta.model_score_terms`` (and that of every merged part). A
+    sidecar scored before the term was recorded is judged by its lambdas: a
+    positive ``segmentation`` lambda means the raw backend score is inside v_t.
+    """
+    metas: list[Mapping[str, Any]] = [sidecar_meta]
+    for dataset_id in sidecar_meta.get("merged_from", []) or []:
+        part = sidecar_meta.get(dataset_id)
+        if isinstance(part, Mapping):
+            metas.append(part)
+    terms: set[str] = set()
+    for meta in metas:
+        v_meta = meta.get("v_meta")
+        if not isinstance(v_meta, Mapping):
+            continue
+        if "model_score_terms" in v_meta:
+            terms.update(str(t) for t in v_meta.get("model_score_terms") or [])
+        elif float((v_meta.get("lambdas") or {}).get("segmentation", 0.0) or 0.0) > 0.0:
+            terms.add("segmentation")
+    return sorted(terms)
 
 
 @dataclass
@@ -45,6 +69,9 @@ class WeightResult:
     #: True where the transition is excluded from training entirely.
     dropped: np.ndarray
     meta: dict[str, Any] = field(default_factory=dict)
+    #: ``factorized`` only: per-transition action weight ``w_act``; ``w`` then
+    #: holds the observation weight ``w_obs`` of a chunk's anchor frame.
+    w_action: np.ndarray | None = None
 
     def __len__(self) -> int:
         return len(self.keys)
@@ -60,6 +87,7 @@ def compute_weights(
     v: np.ndarray | None = None,
     c: np.ndarray | None = None,
     q_perception: np.ndarray | None = None,
+    v_model_score_terms: Sequence[str] = (),
 ) -> WeightResult:
     """Apply the weighting formula to aligned score arrays.
 
@@ -67,11 +95,25 @@ def compute_weights(
     Those are resolved by ``cfg.missing_handling`` -- ``w_min`` (default, keep
     the sample at the floor), ``one`` (treat as fully trusted) or ``drop``
     (exclude it) -- and are always reported, never hidden.
+
+    ``v_model_score_terms`` names model-score terms inside ``v`` (see
+    :func:`v_model_score_terms`). A method that uses both such a ``v`` and
+    ``q_perception`` is refused, because both would count the same detector
+    scores.
     """
     cfg.validate()
     keys = np.asarray(keys, dtype=object)
     n = len(keys)
     alpha = cfg.effective_alpha()
+    if cfg.method == "factorized":
+        return _factorized_weights(
+            cfg,
+            keys=keys,
+            v=v,
+            c=c,
+            q_perception=q_perception,
+            v_model_score_terms=v_model_score_terms,
+        )
     coefficients: dict[str, float] = {
         "visibility_only": {"v": 1.0},
         "reliability_only": {"c": 1.0},
@@ -89,23 +131,6 @@ def compute_weights(
     coefficients = {name: float(w) for name, w in coefficients.items() if w > 0}
     if cfg.method != "uniform" and not coefficients:
         raise ValueError(f"weighting method {cfg.method!r} has no positive input coefficients")
-    values_in = {"v": v, "c": c, "q_perception": q_perception}
-
-    def prepare(arr: np.ndarray | None, name: str) -> tuple[np.ndarray, np.ndarray]:
-        if arr is None:
-            return np.zeros(n), np.zeros(n, dtype=bool)
-        a = np.asarray(arr, dtype=np.float64).reshape(-1)
-        if a.size != n:
-            raise ValueError(f"{name} has {a.size} values but there are {n} keys")
-        ok = np.isfinite(a)
-        if np.any(ok & ((a < -1e-6) | (a > 1 + 1e-6))):
-            raise ValueError(f"{name} must lie in [0,1]")
-        return np.where(ok, np.clip(a, 0.0, 1.0), 0.0), ok
-
-    v_arr, v_ok = prepare(v, "v")
-    c_arr, c_ok = prepare(c, "c")
-    q_arr, q_ok = prepare(q_perception, "q_perception")
-
     if cfg.method == "uniform":
         # Bit-for-bit identical to unweighted training: every sample weighs 1,
         # so the normalised weighted mean reduces to the plain mean.
@@ -122,16 +147,55 @@ def compute_weights(
                 "note": "uniform weighting is exactly the unweighted baseline",
             },
         )
+    return _weights_from_coefficients(
+        cfg,
+        coefficients,
+        keys=keys,
+        values_in={"v": v, "c": c, "q_perception": q_perception},
+        v_model_score_terms=v_model_score_terms,
+        alpha=alpha,
+    )
 
-    arrays = {"v": v_arr, "c": c_arr, "q_perception": q_arr}
-    availability = {"v": v_ok, "c": c_ok, "q_perception": q_ok}
-    missing_inputs = []
-    for name in coefficients:
-        if values_in[name] is None:
-            missing_inputs.append(name)
+
+def _prepare_scores(arr: np.ndarray | None, name: str, n: int) -> tuple[np.ndarray, np.ndarray]:
+    if arr is None:
+        return np.zeros(n), np.zeros(n, dtype=bool)
+    a = np.asarray(arr, dtype=np.float64).reshape(-1)
+    if a.size != n:
+        raise ValueError(f"{name} has {a.size} values but there are {n} keys")
+    ok = np.isfinite(a)
+    if np.any(ok & ((a < -1e-6) | (a > 1 + 1e-6))):
+        raise ValueError(f"{name} must lie in [0,1]")
+    return np.where(ok, np.clip(a, 0.0, 1.0), 0.0), ok
+
+
+def _weights_from_coefficients(
+    cfg: WeightingConfig,
+    coefficients: Mapping[str, float],
+    *,
+    keys: np.ndarray,
+    values_in: Mapping[str, np.ndarray | None],
+    v_model_score_terms: Sequence[str],
+    alpha: float | None,
+    label: str | None = None,
+) -> WeightResult:
+    """clip(normalised weighted sum of the named scores, w_min, w_max)."""
+    method = label or cfg.method
+    n = len(keys)
+    shared_terms = sorted(v_model_score_terms)
+    if shared_terms and "v" in coefficients and "q_perception" in coefficients:
+        raise ValueError(
+            f"weighting method {method!r} combines q_perception with a v_t that "
+            f"already contains model scores {shared_terms}; rescore with "
+            "visibility.lambda_segmentation=0 so the detector score is counted once"
+        )
+    prepared = {name: _prepare_scores(values_in.get(name), name, n) for name in ("v", "c", "q_perception")}
+    arrays = {name: arr for name, (arr, _) in prepared.items()}
+    availability = {name: ok for name, (_, ok) in prepared.items()}
+    missing_inputs = [name for name in coefficients if values_in.get(name) is None]
     if missing_inputs:
         raise ValueError(
-            f"weighting method {cfg.method!r} needs scores: {', '.join(missing_inputs)}"
+            f"weighting method {method!r} needs scores: {', '.join(missing_inputs)}"
         )
     required = list(coefficients)
     all_present = np.logical_and.reduce([availability[name] for name in required])
@@ -180,7 +244,7 @@ def compute_weights(
         missing=missing,
         dropped=dropped,
         meta={
-            "method": cfg.method,
+            "method": method,
             "alpha": alpha if cfg.method in {"combined", "hard_filter", "visibility_only", "reliability_only"} else None,
             "alpha_configured": cfg.alpha,
             "w_min": cfg.w_min,
@@ -194,8 +258,78 @@ def compute_weights(
             "uses_visibility": "v" in coefficients,
             "uses_reliability": "c" in coefficients,
             "uses_perception": "q_perception" in coefficients,
-            "coefficients": coefficients,
+            "v_model_score_terms": shared_terms,
+            "coefficients": dict(coefficients),
         },
+    )
+
+
+def _factorized_weights(
+    cfg: WeightingConfig,
+    *,
+    keys: np.ndarray,
+    v: np.ndarray | None,
+    c: np.ndarray | None,
+    q_perception: np.ndarray | None,
+    v_model_score_terms: Sequence[str],
+) -> WeightResult:
+    r"""Observation and action weights, kept apart.
+
+    .. math::
+
+       w_{i,k} = w^{obs}_{t_i} \cdot w^{act}_{t_i + k}
+
+    A SmolVLA sample conditions on the single frame ``t`` and supervises the
+    actions ``t .. t+H-1``. The frame's quality (``v``, ``q_perception``,
+    mixed by ``beta_visibility``/``beta_perception``) therefore scales the
+    whole chunk, while each recorded action's reliability ``c`` scales only its
+    own step. ``WeightResult.w`` holds ``w_obs`` and ``w_action`` holds
+    ``w_act``; both are clipped to ``[w_min, w_max]`` with the usual missing
+    handling.
+    """
+    obs_coefficients = {
+        name: float(beta)
+        for name, beta in (("v", cfg.beta_visibility), ("q_perception", cfg.beta_perception))
+        if beta > 0
+    }
+    values_in = {"v": v, "c": c, "q_perception": q_perception}
+    obs = _weights_from_coefficients(
+        cfg,
+        obs_coefficients,
+        keys=keys,
+        values_in=values_in,
+        v_model_score_terms=v_model_score_terms,
+        alpha=None,
+        label="factorized:observation",
+    )
+    act = _weights_from_coefficients(
+        cfg,
+        {"c": 1.0},
+        keys=keys,
+        values_in=values_in,
+        v_model_score_terms=(),
+        alpha=None,
+        label="factorized:action",
+    )
+    meta = dict(obs.meta)
+    meta.update(
+        {
+            "method": "factorized",
+            "uses_reliability": True,
+            "observation_coefficients": obs.meta["coefficients"],
+            "action_coefficients": act.meta["coefficients"],
+            "n_action_missing": int(act.missing.sum()),
+            "formula": "w[i,k] = w_obs(t_i) * w_act(t_i + k)",
+        }
+    )
+    return WeightResult(
+        keys=keys,
+        w=obs.w,
+        trust=obs.trust,
+        missing=obs.missing,
+        dropped=obs.dropped | act.dropped,
+        meta=meta,
+        w_action=act.w,
     )
 
 
@@ -312,6 +446,12 @@ def weight_report(result: WeightResult, *, n_total: int | None = None) -> dict[s
             "max": round(float(qs[6]), 6),
         }
         out["weight_histogram"] = np.histogram(w, bins=10, range=(0.0, 1.0))[0].tolist()
+        if result.w_action is not None:
+            wa = np.asarray(result.w_action, dtype=np.float64)
+            out["action_weight_mean"] = round(float(wa.mean()), 6)
+            out["action_weight_histogram"] = np.histogram(wa, bins=10, range=(0.0, 1.0))[0].tolist()
+            # Weight of the anchor step itself, w_obs(t) * w_act(t).
+            out["anchor_step_weight_mean"] = round(float((w * wa).mean()), 6)
         trust = np.asarray(result.trust, dtype=np.float64)
         finite = trust[np.isfinite(trust)]
         if finite.size:

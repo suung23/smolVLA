@@ -1,139 +1,126 @@
-"""Calibration metrics for task-relevant perception confidence."""
+"""Label-free diagnostics for perception confidence.
+
+There are no manual labels, so calibration metrics (Brier score, ECE,
+reliability diagrams) are not computed. What can be checked without labels:
+
+* **coverage** -- how often each entity/camera/condition was scored, counted as
+  a detector miss, or unavailable, and why;
+* **distribution** of the normalised confidence and of the frame-level q;
+* **paired condition shift** -- every corrupted variant transition is paired
+  with the clean transition at the same episode/frame, and
+  ``delta = q_variant - q_clean`` is summarised per condition. A useful q drops
+  under perception corruptions (occlusion, blur, exposure) and stays put under
+  action-only ones (action noise/outliers, temporal shift).
+"""
 
 from __future__ import annotations
 
-from collections import defaultdict
-from pathlib import Path
-from typing import Any, Sequence
+from collections import Counter, defaultdict
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from ..ids import TransitionID
 from ..scoring.confidence import PerceptionObservation
+from .metrics import distribution_summary
 
 
-def calibration_metrics(
-    observations: Sequence[PerceptionObservation], *, bins: int = 10
+def outcome_counts(rows: Sequence[PerceptionObservation]) -> dict[str, Any]:
+    outcomes = Counter(r.outcome or "pending" for r in rows)
+    reasons = Counter(r.missing_reason for r in rows if r.missing_reason)
+    n = len(rows)
+    return {
+        "n": n,
+        "scored": outcomes.get("scored", 0),
+        "failure": outcomes.get("failure", 0),
+        "unavailable": outcomes.get("unavailable", 0),
+        "scored_fraction": round(outcomes.get("scored", 0) / n, 6) if n else None,
+        "reasons": dict(sorted(reasons.items())),
+    }
+
+
+def _condition_of(key: str) -> tuple[str, str]:
+    """``(condition, clean_key)`` for a transition key."""
+    ident = TransitionID.parse(key)
+    base, _, condition = ident.dataset_id.partition("__")
+    clean = TransitionID(base, ident.episode_index, ident.frame_index).key
+    return (condition or "clean"), clean
+
+
+def paired_condition_shift(
+    q_by_key: Mapping[str, float], *, splits: Mapping[str, str] | None = None
 ) -> dict[str, Any]:
-    """Brier score, reliability bins, ECE, and empirical prediction quality."""
-    labeled = [r for r in observations if r.quality_label is not None]
-    scored = [r for r in labeled if r.available and r.calibrated_confidence is not None]
-    missing_raw = sum(r.raw_confidence is None for r in labeled)
-    unscored_failures = sum(
-        r.raw_confidence is None and r.quality_label is False for r in labeled
-    )
-    if not scored:
-        return {
-            "status": "no_scored_labels",
-            "n_labeled": len(labeled),
-            "n_missing_raw_score": missing_raw,
-            "n_unscored_failures": unscored_failures,
-            "labeled_success_rate": (
-                round(float(np.mean([bool(r.quality_label) for r in labeled])), 6)
-                if labeled else None
-            ),
-            "n_scored": 0,
-        }
-    p = np.clip(np.asarray([r.calibrated_confidence for r in scored], dtype=np.float64), 0, 1)
-    y = np.asarray([bool(r.quality_label) for r in scored], dtype=np.float64)
-    edges = np.linspace(0.0, 1.0, bins + 1)
-    rows = []
-    ece = 0.0
-    for i in range(bins):
-        member = (p >= edges[i]) & ((p < edges[i + 1]) if i < bins - 1 else (p <= edges[i + 1]))
-        if not member.any():
+    """Per condition: q of a corrupted transition minus q of its clean twin."""
+    deltas: dict[str, list[float]] = defaultdict(list)
+    unpaired: Counter[str] = Counter()
+    for key, value in q_by_key.items():
+        condition, clean_key = _condition_of(key)
+        if condition == "clean":
             continue
-        confidence = float(p[member].mean())
-        accuracy = float(y[member].mean())
-        count = int(member.sum())
-        ece += count / len(p) * abs(confidence - accuracy)
-        rows.append({
-            "lower": round(float(edges[i]), 6),
-            "upper": round(float(edges[i + 1]), 6),
-            "count": count,
-            "mean_confidence": round(confidence, 6),
-            "empirical_success_rate": round(accuracy, 6),
-        })
-    return {
-        "status": "ok",
-        "n_labeled": len(labeled),
-        "n_missing_raw_score": int(missing_raw),
-        "n_unscored_failures": int(unscored_failures),
-        "raw_score_coverage": round(len(scored) / max(len(labeled), 1), 6),
-        "n_scored": len(scored),
-        "positive_rate": round(float(y.mean()), 6),
-        "labeled_success_rate": round(
-            float(np.mean([bool(r.quality_label) for r in labeled])), 6
-        ),
-        "brier_score": round(float(np.mean((p - y) ** 2)), 6),
-        "ece": round(float(ece), 6),
-        "bins": rows,
-    }
+        if splits is not None and splits.get(key) == "train":
+            continue
+        clean = q_by_key.get(clean_key)
+        if value is None or clean is None or not np.isfinite(value) or not np.isfinite(clean):
+            unpaired[condition] += 1
+            continue
+        deltas[condition].append(float(value) - float(clean))
+    out: dict[str, Any] = {}
+    for condition in sorted(set(deltas) | set(unpaired)):
+        d = np.asarray(deltas.get(condition, []), dtype=np.float64)
+        out[condition] = {
+            "n_pairs": int(d.size),
+            "n_unpaired": int(unpaired.get(condition, 0)),
+            "mean_delta": round(float(d.mean()), 6) if d.size else None,
+            "median_delta": round(float(np.median(d)), 6) if d.size else None,
+            "fraction_lower": round(float(np.mean(d < -1e-9)), 6) if d.size else None,
+        }
+    return out
 
 
-def evaluate_test_confidence(
-    observations: Sequence[PerceptionObservation], *, bins: int = 10
+def confidence_report(
+    observations: Sequence[PerceptionObservation],
+    q_by_key: Mapping[str, float],
 ) -> dict[str, Any]:
-    """Evaluate held-out test labels only, with per-entity/condition reports."""
-    test = [r for r in observations if r.split == "test"]
-    groups: dict[str, list[PerceptionObservation]] = defaultdict(list)
-    for row in test:
-        groups[f"entity:{row.entity_id}"].append(row)
-        groups[f"output_type:{row.output_type}"].append(row)
-        groups[f"camera:{row.camera_id or 'unspecified'}"].append(row)
-        groups[f"condition:{row.condition_id}|severity:{row.severity or 'unspecified'}"].append(row)
-    return {
-        "split": "test",
-        "overall": calibration_metrics(test, bins=bins),
-        "by_entity": {
-            name.removeprefix("entity:"): calibration_metrics(rows, bins=bins)
-            for name, rows in groups.items() if name.startswith("entity:")
-        },
-        "by_output_type": {
-            name.removeprefix("output_type:"): calibration_metrics(rows, bins=bins)
-            for name, rows in groups.items() if name.startswith("output_type:")
-        },
-        "by_camera": {
-            name.removeprefix("camera:"): calibration_metrics(rows, bins=bins)
-            for name, rows in groups.items() if name.startswith("camera:")
-        },
-        "by_condition": {
-            name.removeprefix("condition:"): calibration_metrics(rows, bins=bins)
-            for name, rows in groups.items() if name.startswith("condition:")
-        },
+    """Coverage, distributions and paired condition shift; no labels used."""
+    groups: dict[str, dict[str, list[PerceptionObservation]]] = {
+        "by_entity": defaultdict(list),
+        "by_camera": defaultdict(list),
+        "by_condition": defaultdict(list),
+        "by_split": defaultdict(list),
     }
+    normalized: dict[str, list[float]] = defaultdict(list)
+    split_of_key: dict[str, str] = {}
+    for row in observations:
+        groups["by_entity"][row.entity_id].append(row)
+        groups["by_camera"][row.camera_id or "unspecified"].append(row)
+        groups["by_condition"][row.condition_id].append(row)
+        groups["by_split"][row.split or "unassigned"].append(row)
+        split_of_key[row.key] = row.split
+        if row.normalized_confidence is not None:
+            normalized[f"{row.entity_id}|{row.condition_id}"].append(row.normalized_confidence)
 
+    q_by_condition: dict[str, list[float]] = defaultdict(list)
+    for key, value in q_by_key.items():
+        q_by_condition[_condition_of(key)[0]].append(value)
 
-def write_reliability_svg(metrics: dict[str, Any], path: str | Path) -> None:
-    """Write a dependency-free reliability diagram from test calibration bins."""
-    from ..io_utils import ensure_dir
-
-    target = Path(path)
-    ensure_dir(target.parent)
-    width, height = 680, 520
-    left, top, size = 78, 48, 460
-    x = lambda value: left + float(value) * size
-    y = lambda value: top + (1.0 - float(value)) * size
-    bins = metrics.get("overall", {}).get("bins", [])
-    points = " ".join(
-        f"{x(b['mean_confidence']):.1f},{y(b['empirical_success_rate']):.1f}"
-        for b in bins
-    )
-    circles = "\n".join(
-        f'<circle cx="{x(b["mean_confidence"]):.1f}" cy="{y(b["empirical_success_rate"]):.1f}" r="{min(10, 4 + b["count"] ** 0.5):.1f}" fill="#147d92" fill-opacity="0.8"><title>n={b["count"]}, confidence={b["mean_confidence"]}, success={b["empirical_success_rate"]}</title></circle>'
-        for b in bins
-    )
-    svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">
-<rect width="100%" height="100%" fill="white"/>
-<text x="{width/2}" y="28" text-anchor="middle" font-family="sans-serif" font-size="18">Held-out test reliability diagram</text>
-<line x1="{left}" y1="{top+size}" x2="{left+size}" y2="{top}" stroke="#9aa4b2" stroke-dasharray="6 5"/>
-<line x1="{left}" y1="{top}" x2="{left}" y2="{top+size}" stroke="#263445"/>
-<line x1="{left}" y1="{top+size}" x2="{left+size}" y2="{top+size}" stroke="#263445"/>
-<polyline points="{points}" fill="none" stroke="#147d92" stroke-width="3"/>
-{circles}
-<text x="{left+size/2}" y="{height-20}" text-anchor="middle" font-family="sans-serif" font-size="14">Mean calibrated confidence</text>
-<text transform="translate(20 {top+size/2}) rotate(-90)" text-anchor="middle" font-family="sans-serif" font-size="14">Empirical success rate</text>
-<text x="{left}" y="{top+size+20}" font-family="sans-serif" font-size="11">0</text><text x="{left+size-5}" y="{top+size+20}" font-family="sans-serif" font-size="11">1</text>
-<text x="{left-22}" y="{top+size+4}" font-family="sans-serif" font-size="11">0</text><text x="{left-22}" y="{top+5}" font-family="sans-serif" font-size="11">1</text>
-<text x="{width-115}" y="{height-48}" font-family="sans-serif" font-size="11">Point size: sample count</text>
-</svg>'''
-    target.write_text(svg, encoding="utf-8")
+    return {
+        "labels_used": False,
+        "coverage": {
+            "overall": outcome_counts(observations),
+            **{
+                name: {k: outcome_counts(v) for k, v in sorted(rows.items())}
+                for name, rows in groups.items()
+            },
+        },
+        "normalized_confidence": {
+            name: distribution_summary(np.asarray(values), name=name)
+            for name, values in sorted(normalized.items())
+        },
+        "q_perception": {
+            condition: distribution_summary(np.asarray(values, dtype=np.float64), name=condition)
+            for condition, values in sorted(q_by_condition.items())
+        },
+        "paired_condition_shift_non_train": paired_condition_shift(
+            q_by_key, splits=split_of_key
+        ),
+    }

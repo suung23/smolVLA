@@ -139,12 +139,21 @@ class ImageQualityConfig:
 
 @dataclass
 class VisibilityConfig:
-    """v_t = l_o*q_object + l_g*q_gripper + l_s*q_seg + l_i*q_image."""
+    """v_t = l_o*q_object + l_g*q_gripper + l_i*q_image (data properties only).
 
-    lambda_object: float = 0.30
-    lambda_gripper: float = 0.25
-    lambda_segmentation: float = 0.20
-    lambda_image_quality: float = 0.25
+    The segmentation backend's own score is a *model* confidence, not a
+    property of the recorded frame. It is kept as raw evidence in the sidecar
+    and enters training only through label-free ``q_perception``. The default
+    lambdas are the original 0.30/0.25/0.25 rescaled to sum to 1 without it.
+    ``lambda_segmentation > 0`` reproduces the legacy v_t that mixed the raw
+    score in (configs/visibility/legacy_seg_confidence.yaml); such a v_t must
+    not be combined with q_perception, which reads the same scores.
+    """
+
+    lambda_object: float = 0.375
+    lambda_gripper: float = 0.3125
+    lambda_segmentation: float = 0.0
+    lambda_image_quality: float = 0.3125
 
     #: What to do when a component has no evidence.
     #: "renormalize" (default) drops it and rescales the remaining lambdas;
@@ -183,50 +192,66 @@ class VisibilityConfig:
 
 @dataclass
 class PerceptionEntityConfig:
-    """Task-specific success criterion and aggregation weight for one entity."""
+    """One task-relevant entity and its weight in the frame-level q.
+
+    ``prompt`` selects that prompt's score among the role's backend prompts
+    (e.g. "the pot" under ``object``); without it the role's best detection
+    score is used.
+    """
 
     entity_id: str
     role: str
     output_type: str
     importance: float = 1.0
     critical: bool = False
-    success_metric: str = "iou"
-    success_threshold: float = 0.5
+    prompt: str | None = None
 
     def validate(self) -> None:
         if not self.entity_id or not self.role or not self.output_type:
             raise ValueError("perception entities need entity_id, role, and output_type")
         if self.importance < 0:
             raise ValueError(f"importance must be non-negative for {self.entity_id!r}")
-        if self.success_threshold < 0:
-            raise ValueError(f"success_threshold must be non-negative for {self.entity_id!r}")
-        if self.success_metric.lower() in {"iou", "accuracy", "probability", "success_rate"} and self.success_threshold > 1:
-            raise ValueError(f"{self.success_metric} threshold must lie in [0,1] for {self.entity_id!r}")
 
 
 @dataclass
 class ConfidenceConfig:
-    """Perception confidence calibration and task-level aggregation."""
+    """Label-free perception confidence and its task-level aggregation.
+
+    No manual labels are used: raw scores are normalised against a reference
+    percentile of clean, non-test episodes (``normalization``), not calibrated.
+    """
 
     enabled: bool = False
-    calibrator: str = "platt"
-    min_samples: int = 20
-    min_per_class: int = 2
-    camera_aggregation: str = "mean"
+    #: "reference_percentile": clip(s / P_k(reference), 0, 1); "identity": clip(s, 0, 1).
+    normalization: str = "reference_percentile"
+    reference_percentile: float = 90.0
+    min_reference_samples: int = 20
+    #: "failure": a model that ran and found nothing counts as confidence 0;
+    #: "unavailable": it is treated as unknown.
+    miss_policy: str = "failure"
+    camera_aggregation: str = "maximum"
+    #: Unsampled transitions borrow the nearest sampled frame's q within this
+    #: many frames. ``None`` -> stride - 1 (every frame of a strided pass); 0 off.
+    alignment_max_frames: int | None = None
     model_id: str = "unknown"
     model_version: str = "unknown"
     predictions_path: str = "outputs/confidence/predictions__{dataset}.csv"
-    labels_path: str = "outputs/confidence/labels__{dataset}.csv"
     observations_path: str = "outputs/confidence/observations__{dataset}.jsonl"
     entities: list[PerceptionEntityConfig] = field(default_factory=list)
 
     def validate(self) -> None:
-        if self.calibrator not in {"platt", "isotonic"}:
-            raise ValueError("confidence.calibrator must be 'platt' or 'isotonic'")
-        if self.min_samples < 2 or self.min_per_class < 1:
-            raise ValueError("confidence calibration sample limits must be positive")
+        if self.normalization not in {"reference_percentile", "identity"}:
+            raise ValueError("confidence.normalization must be 'reference_percentile' or 'identity'")
+        if not 0.0 < self.reference_percentile <= 100.0:
+            raise ValueError("confidence.reference_percentile must lie in (0, 100]")
+        if self.min_reference_samples < 1:
+            raise ValueError("confidence.min_reference_samples must be positive")
+        if self.miss_policy not in {"failure", "unavailable"}:
+            raise ValueError("confidence.miss_policy must be 'failure' or 'unavailable'")
         if self.camera_aggregation not in {"mean", "minimum", "maximum"}:
             raise ValueError("confidence.camera_aggregation must be mean/minimum/maximum")
+        if self.alignment_max_frames is not None and self.alignment_max_frames < 0:
+            raise ValueError("confidence.alignment_max_frames must be >= 0")
         ids = [entity.entity_id for entity in self.entities]
         if len(ids) != len(set(ids)):
             raise ValueError(f"duplicate perception entity ids: {ids}")
@@ -352,7 +377,8 @@ class WeightingConfig:
     """w_t = clip(alpha*v_t + (1-alpha)*c_t, w_min, 1)."""
 
     #: Also supports perception_only, visibility_perception,
-    #: perception_reliability, and combined_three_way.
+    #: perception_reliability, combined_three_way, and factorized
+    #: (w[i,k] = w_obs(t) * w_act(t+k); see svdt.weighting.weights).
     method: str = "combined"
     alpha: float = 0.5
     beta_visibility: float = 0.34
@@ -400,6 +426,7 @@ class WeightingConfig:
             "visibility_perception",
             "perception_reliability",
             "combined_three_way",
+            "factorized",
         }
         if self.method not in known:
             raise ValueError(
@@ -418,6 +445,17 @@ class WeightingConfig:
                 raise ValueError("visibility_perception requires a positive visibility or perception beta")
             if self.method == "perception_reliability" and self.beta_perception + self.beta_reliability <= 0:
                 raise ValueError("perception_reliability requires a positive perception or reliability beta")
+        if self.method == "factorized":
+            # w[i,k] = w_obs(t) * w_act(t+k): the betas mix only the
+            # observation side (v, q_perception); c is the action side alone.
+            if not (0.0 <= self.beta_visibility <= 1.0 and 0.0 <= self.beta_perception <= 1.0):
+                raise ValueError("beta_visibility and beta_perception must lie in [0,1]")
+            if self.beta_visibility + self.beta_perception <= 0:
+                raise ValueError("factorized needs a positive beta_visibility or beta_perception")
+            if self.chunk_alignment != "anchor":
+                raise ValueError(
+                    "factorized weights every chunk step itself; chunk_alignment must stay 'anchor'"
+                )
         if not 0.0 <= self.w_min <= self.w_max <= 1.0:
             raise ValueError(
                 f"require 0 <= w_min <= w_max <= 1, got {self.w_min}, {self.w_max}"
@@ -496,15 +534,20 @@ class SplitConfig:
 
 @dataclass
 class PolicyConfig:
-    """SmolVLA checkpoint identity and the knobs we are allowed to touch.
+    """Policy identity and the knobs we are allowed to touch.
 
-    SmolVLA's own preprocessing / normalisation / action-chunk handling is left
-    to LeRobot's processor pipeline; we only read ``chunk_size`` to align
-    weights with chunks.
+    ``type`` is a LeRobot policy name. Weighted training supports ``smolvla``
+    and ``act`` (see :mod:`svdt.train.policy_losses`). The policy's own
+    preprocessing / normalisation / action-chunk handling is left to LeRobot's
+    processor pipeline; we only read ``chunk_size`` to align weights with
+    chunks.
     """
 
     type: str = "smolvla"
-    pretrained_path: str = "lerobot/smolvla_base"
+    #: Checkpoint to fine-tune. ``None`` trains from scratch (ACT has no
+    #: pretrained policy checkpoint; its ResNet backbone still starts from
+    #: ImageNet weights).
+    pretrained_path: str | None = "lerobot/smolvla_base"
     revision: str | None = None
     #: Read from the checkpoint's ``config.json`` when None. Verified value for
     #: ``lerobot/smolvla_base`` is 50.

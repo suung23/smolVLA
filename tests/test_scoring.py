@@ -24,6 +24,11 @@ from svdt.scoring.reliability import (
     robust_scale,
 )
 from svdt.scoring.segmentation import make_segmentation_backend
+from svdt.scoring.segmentation.base import (
+    SegmentationBackend,
+    SegmentationResult,
+    TargetObservation,
+)
 from svdt.scoring.visibility import (
     VisibilityScorer,
     compensation_report,
@@ -195,7 +200,7 @@ def test_visibility_without_segmentation_evidence_flags_missing(source):
     assert result.missing_evidence.all()
     # Only the image-quality component survives, so v_t equals it exactly.
     assert result.v == pytest.approx(result.components["q_image_quality"], abs=1e-6)
-    assert result.meta["lambdas"]["object"] == 0.30  # config untouched
+    assert result.meta["lambdas"]["object"] == 0.375  # config untouched
 
 
 def test_visibility_scores_are_in_range_and_components_preserved(source):
@@ -203,11 +208,72 @@ def test_visibility_scores_are_in_range_and_components_preserved(source):
     scorer = VisibilityScorer(cfg, source.schema)
     result = scorer.score(scorer.collect(source, [0, 1], stride=2))
     assert 0.0 <= result.v.min() and result.v.max() <= 1.0
-    for name in ("q_object", "q_gripper", "q_segmentation", "q_image_quality"):
+    for name in ("q_object", "q_gripper", "q_image_quality"):
         assert name in result.components
         assert 0.0 <= result.components[name].min() <= result.components[name].max() <= 1.0
+    assert "q_segmentation" not in result.components  # model score, not data quality
     # Raw measurements are kept for sensitivity analysis.
     assert any(k.startswith("raw_laplacian_var") for k in result.raw)
+
+
+class _ConstantScoreBackend(SegmentationBackend):
+    """Every frame: both targets visible over a fixed area, at a fixed raw score."""
+
+    name = "constant_score"
+    roles = ("object", "gripper")
+
+    def __init__(self, score: float) -> None:
+        self.score = float(score)
+
+    def segment_batch(self, images, camera_key, *, keep_masks=False):
+        arr = np.asarray(images)
+        area = int(arr.shape[1] * arr.shape[2])
+        return [
+            SegmentationResult(
+                backend=self.name,
+                camera_key=camera_key,
+                image_area_px=area,
+                targets={
+                    role: TargetObservation(role=role, area_px=area / 10, confidence=self.score)
+                    for role in self.roles
+                },
+            )
+            for _ in range(arr.shape[0])
+        ]
+
+
+def _score_with_backend(source, cfg, raw_score):
+    scorer = VisibilityScorer(cfg, source.schema, backend=_ConstantScoreBackend(raw_score))
+    return scorer.score(scorer.collect(source, [0], stride=2))
+
+
+def test_v_t_ignores_the_backend_raw_score_by_default(source):
+    cfg = VisibilityConfig()
+    confident = _score_with_backend(source, cfg, 0.9)
+    unsure = _score_with_backend(source, cfg, 0.1)
+    # Same frames, same masks: only the model's self-reported score differs,
+    # and that must not move a data-quality score.
+    assert confident.v == pytest.approx(unsure.v, abs=1e-7)
+    assert "q_segmentation" not in confident.components
+    assert confident.meta["model_score_terms"] == []
+    # The raw score is still kept for the label-free q_perception path.
+    assert np.nanmax(confident.raw["seg_confidence__object"]) == pytest.approx(0.9)
+    assert np.nanmax(unsure.raw["seg_confidence__object"]) == pytest.approx(0.1)
+
+
+def test_legacy_lambdas_restore_the_raw_score_term(source):
+    cfg = VisibilityConfig(
+        lambda_object=0.30,
+        lambda_gripper=0.25,
+        lambda_segmentation=0.20,
+        lambda_image_quality=0.25,
+    )
+    confident = _score_with_backend(source, cfg, 0.9)
+    unsure = _score_with_backend(source, cfg, 0.1)
+    assert confident.meta["model_score_terms"] == ["segmentation"]
+    assert "q_segmentation" in confident.components
+    # 0.20 * (0.9 - 0.1) on every frame.
+    assert (confident.v - unsure.v) == pytest.approx(0.16, abs=1e-5)
 
 
 def test_visibility_keys_carry_each_sources_dataset_id(source, corruption_specs):

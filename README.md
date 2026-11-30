@@ -29,8 +29,9 @@ svdt download -c configs/dataset/cabinet.yaml --yes
 svdt env
 svdt score -c configs/dataset/cabinet.yaml -c configs/weighting/combined.yaml
 svdt train -c configs/train/cabinet_smolvla.yaml --dry-run
+svdt train -c configs/train/cabinet_act.yaml --dry-run      # ACT (처음부터 학습)
 ```
 
 합성 smoke 설정은 `configs/train/synthetic_smoke.yaml`에서 확인할 수 있습니다. 데이터셋별 사실과 실행 절차는 [docs/datasets.md](docs/datasets.md)를 참고하세요.
 
-검토 라벨이 있는 경우 confidence workflow는 validation episode에서 원점수를 보정하고 held-out test에서 calibration을 평가합니다. 실행과 CSV 형식은 [docs/confidence.md](docs/confidence.md)를 참고하세요.
+Perception confidence(q_perception)는 수작업 라벨 없이 계산합니다. 모델 원점수를 clean train/val episode의 기준 분위수로 정규화하고(보정 없음), 미검출·미평가·stride 정렬을 구분해 sidecar에 붙입니다. `svdt confidence-score`로 실행하며, 형식과 진단은 [docs/confidence.md](docs/confidence.md)를 참고하세요.

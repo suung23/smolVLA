@@ -8,10 +8,24 @@ correct -- that is :mod:`svdt.scoring.reliability`'s job.
 
 .. math::
 
-   v_t = \lambda_o q_{object,t} + \lambda_g q_{gripper,t}
-       + \lambda_s q_{seg,t} + \lambda_i q_{image,t}
+   v_t = \lambda_o q_{object,t} + \lambda_g q_{gripper,t} + \lambda_i q_{image,t}
 
-with defaults ``0.30 / 0.25 / 0.20 / 0.25`` (validated to sum to 1).
+with defaults ``0.375 / 0.3125 / 0.3125`` (validated to sum to 1).
+
+Data quality, not model confidence
+----------------------------------
+``v_t`` describes the recorded frame: how much of each target is visible and
+how good the image is. The segmentation backend's own score says how sure the
+*model* is, which is a different quantity; it is stored as raw
+``seg_confidence__*`` evidence and reaches training only as label-free
+``q_perception`` (:mod:`svdt.scoring.confidence`). The masks behind
+``q_object``/``q_gripper`` still come from that model: it is the measuring
+instrument for visible area, and whether its masks can be trusted is exactly
+what ``q_perception`` estimates.
+
+``lambda_segmentation > 0`` restores the legacy formula, which added the mean
+raw backend score as ``q_seg`` (legacy defaults ``0.30 / 0.25 / 0.20 / 0.25``).
+It is kept only to reproduce the earlier baseline.
 
 Visible fraction needs a denominator
 ------------------------------------
@@ -74,6 +88,10 @@ class EpisodeVisibilityRaw:
     #: Role/camera-specific raw model scores, retaining NaN when absent.
     confidence_by_camera: dict[str, np.ndarray] = field(default_factory=dict)
     evidence_by_camera: dict[str, np.ndarray] = field(default_factory=dict)
+    #: ``<role>__<camera>__<prompt index>`` -> (T,) best raw score for that
+    #: prompt (NaN where the model reported none). Only for backends that
+    #: expose per-prompt scores; the index follows ``backend.prompts[role]``.
+    confidence_by_prompt: dict[str, np.ndarray] = field(default_factory=dict)
     #: role -> (T,) bool, False means the backend produced no evidence
     evidence: dict[str, np.ndarray] = field(default_factory=dict)
     #: camera_key -> raw image-quality measurements
@@ -149,6 +167,15 @@ def extract_episode_raw(
     cam_ev_batches: dict[str, list[np.ndarray]] = {
         f"{r}__{c}": [] for r in roles for c in camera_keys
     }
+    backend_prompts: dict[str, list[str]] = {
+        r: list(p) for r, p in (getattr(backend, "prompts", None) or {}).items() if r in roles
+    }
+    prompt_conf_batches: dict[str, list[np.ndarray]] = {
+        f"{r}__{c}__{i}": []
+        for r, plist in backend_prompts.items()
+        for c in camera_keys
+        for i in range(len(plist))
+    }
     image_area = 0
 
     for batch in source.iter_image_batches(
@@ -184,7 +211,18 @@ def extract_episode_raw(
             else:
                 results = backend.segment_batch(images, cam, keep_masks=keep_masks)
 
+            this_prompt_conf = {
+                f"{role}__{cam}__{p_index}": np.full(n, np.nan, dtype=np.float32)
+                for role, plist in backend_prompts.items()
+                for p_index in range(len(plist))
+            }
             for i, res in enumerate(results):
+                for role, plist in backend_prompts.items():
+                    scores = res.get(role).extras.get("prompt_scores") or {}
+                    for p_index, prompt in enumerate(plist):
+                        value = scores.get(prompt)
+                        if value is not None and np.isfinite(value):
+                            this_prompt_conf[f"{role}__{cam}__{p_index}"][i] = float(value)
                 for role in roles:
                     obs = res.get(role)
                     if not obs.evidence:
@@ -203,6 +241,8 @@ def extract_episode_raw(
                 key = f"{role}__{cam}"
                 cam_conf_batches[key].append(this_cam_conf[role])
                 cam_ev_batches[key].append(this_cam_ev[role])
+            for key, values in this_prompt_conf.items():
+                prompt_conf_batches[key].append(values)
 
         for role in roles:
             area = np.where(any_ev[role], np.maximum(best_area[role], 0.0), np.nan)
@@ -221,6 +261,7 @@ def extract_episode_raw(
         confidence={r: np.concatenate(conf_batches[r]) for r in roles},
         confidence_by_camera={k: np.concatenate(v) for k, v in cam_conf_batches.items()},
         evidence_by_camera={k: np.concatenate(v) for k, v in cam_ev_batches.items()},
+        confidence_by_prompt={k: np.concatenate(v) for k, v in prompt_conf_batches.items() if v},
         evidence={r: np.concatenate(ev_batches[r]) for r in roles},
         image_quality={
             cam: iq.concat_raw(parts) for cam, parts in per_cam_iq.items() if parts
@@ -332,6 +373,7 @@ class VisibilityScorer:
     def score(self, raws: Sequence[EpisodeVisibilityRaw]) -> VisibilityResult:
         if not raws:
             raise ValueError("no episodes to score")
+        use_model_score = self.cfg.lambda_segmentation > 0.0
 
         # Sharpness reference is a dataset-level quantity: pool every camera of
         # every episode so one blurred episode cannot redefine "sharp".
@@ -401,9 +443,11 @@ class VisibilityScorer:
             comp_gripper.append(fractions[ROLE_GRIPPER])
             av_gripper.append(availability[ROLE_GRIPPER])
 
-            # segmentation confidence: mean over roles that reported one
+            # Legacy only: the backend's mean raw score as a v_t component. By
+            # default it is left out of v_t entirely and stays in the raw
+            # seg_confidence__* columns for the label-free q_perception path.
             conf_stack, conf_avail = [], []
-            for role in self.roles:
+            for role in (self.roles if use_model_score else ()):
                 c = raw.confidence.get(role)
                 e = raw.evidence.get(role)
                 if c is None or e is None:
@@ -448,20 +492,25 @@ class VisibilityScorer:
                 raw_cols.setdefault(f"seg_evidence__{role_camera}", []).append(
                     np.asarray(raw.evidence_by_camera[role_camera], dtype=bool)
                 )
+            for role_camera_prompt, values in raw.confidence_by_prompt.items():
+                raw_cols.setdefault(f"seg_prompt_score__{role_camera_prompt}", []).append(
+                    np.asarray(values, dtype=np.float32)
+                )
 
         components = {
             "object": np.concatenate(comp_object),
             "gripper": np.concatenate(comp_gripper),
-            "segmentation": np.concatenate(comp_seg),
             "image_quality": np.concatenate(comp_image),
         }
         n_total = components["object"].size
         availability = {
             "object": np.concatenate(av_object),
             "gripper": np.concatenate(av_gripper),
-            "segmentation": np.concatenate(av_seg),
             "image_quality": np.ones(n_total, dtype=bool),
         }
+        if use_model_score:
+            components["segmentation"] = np.concatenate(comp_seg)
+            availability["segmentation"] = np.concatenate(av_seg)
 
         combined = combine_components(
             components,
@@ -512,6 +561,10 @@ class VisibilityScorer:
             n_components_used=combined.n_available,
             meta={
                 "lambdas": self.cfg.lambdas(),
+                # Which v_t terms are a model's own score rather than a
+                # property of the frame. Weighting refuses to combine a v_t
+                # with a non-empty list and q_perception (double counting).
+                "model_score_terms": ["segmentation"] if use_model_score else [],
                 "missing_policy": self.cfg.missing_policy,
                 "sharpness_reference": reference,
                 "sharpness_reference_source": (

@@ -426,16 +426,29 @@ def attach_perception_scores(
     scores: Mapping[str, float],
     *,
     metadata: Mapping[str, Any] | None = None,
+    aligned_from: Mapping[str, int] | None = None,
 ) -> ScoreSidecar:
-    """Attach independently calibrated task-level confidence by transition key."""
+    """Attach label-free task-level perception confidence by transition key.
+
+    ``aligned_from`` maps transitions whose value was borrowed from a nearby
+    sampled frame to that frame; they are flagged ``q_perception_aligned`` and
+    the source frame is kept in ``raw["q_perception_source_frame"]`` (-1 when
+    the value was measured on the frame itself or is unavailable).
+    """
     values = np.full(len(sidecar), np.nan, dtype=np.float32)
+    source = np.full(len(sidecar), -1, dtype=np.int64)
+    aligned = dict(aligned_from or {})
     for i, key in enumerate(sidecar.keys):
         value = scores.get(str(key))
         if value is not None and np.isfinite(value):
             if not 0.0 <= float(value) <= 1.0:
                 raise ValueError(f"q_perception for {key} lies outside [0,1]")
             values[i] = float(value)
+            if str(key) in aligned:
+                source[i] = int(aligned[str(key)])
     sidecar.q_perception = values
     sidecar.flags["q_perception_available"] = np.isfinite(values)
+    sidecar.flags["q_perception_aligned"] = source >= 0
+    sidecar.raw["q_perception_source_frame"] = source
     sidecar.meta["perception_confidence"] = dict(metadata or {})
     return sidecar

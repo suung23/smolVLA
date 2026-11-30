@@ -78,11 +78,14 @@ def test_default_config_validates_and_matches_the_specification():
     cfg = Config().validate()
     assert cfg.weighting.alpha == 0.5
     assert cfg.weighting.w_min == 0.15
+    # v_t holds data properties only: the segmentation backend's raw score is
+    # model confidence (q_perception's input), so its lambda is 0 and the
+    # original 0.30/0.25/0.25 are rescaled to sum to 1.
     assert cfg.visibility.lambdas() == {
-        "object": 0.30,
-        "gripper": 0.25,
-        "segmentation": 0.20,
-        "image_quality": 0.25,
+        "object": 0.375,
+        "gripper": 0.3125,
+        "segmentation": 0.0,
+        "image_quality": 0.3125,
     }
     assert sum(cfg.visibility.lambdas().values()) == pytest.approx(1.0)
     assert sum(cfg.reliability.weights().values()) == pytest.approx(1.0)

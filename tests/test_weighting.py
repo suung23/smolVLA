@@ -23,6 +23,7 @@ from svdt.weighting.weights import (
     chunk_weights,
     compute_weights,
     hard_filter_mask,
+    v_model_score_terms,
     weight_report,
 )
 
@@ -119,6 +120,50 @@ def test_scores_outside_unit_interval_are_rejected():
         compute_weights(
             WeightingConfig(), keys=KEYS[:2], v=np.array([0.5, 1.4]), c=np.array([0.5, 0.5])
         )
+
+
+def test_q_perception_is_refused_with_a_v_that_holds_model_scores():
+    v = np.array([0.5, 0.5])
+    q = np.array([0.4, 0.9])
+    c = np.array([0.6, 0.6])
+    legacy = ["segmentation"]
+    for method in ("visibility_perception", "combined_three_way"):
+        with pytest.raises(ValueError, match="counted once"):
+            compute_weights(
+                WeightingConfig(method=method),
+                keys=KEYS[:2], v=v, c=c, q_perception=q, v_model_score_terms=legacy,
+            )
+    # Methods that read only one of the two are still fine with a legacy v.
+    for method in ("combined", "perception_reliability"):
+        out = compute_weights(
+            WeightingConfig(method=method),
+            keys=KEYS[:2], v=v, c=c, q_perception=q, v_model_score_terms=legacy,
+        )
+        assert out.meta["v_model_score_terms"] == legacy
+    # A data-only v combines with q_perception.
+    out = compute_weights(
+        WeightingConfig(method="combined_three_way"), keys=KEYS[:2], v=v, c=c, q_perception=q
+    )
+    assert out.meta["v_model_score_terms"] == []
+
+
+def test_v_model_score_terms_reads_new_legacy_and_merged_sidecars():
+    assert v_model_score_terms({"v_meta": {"model_score_terms": []}}) == []
+    assert v_model_score_terms({"v_meta": {"model_score_terms": ["segmentation"]}}) == [
+        "segmentation"
+    ]
+    # Scored before the term was recorded: judged by the stored lambdas.
+    assert v_model_score_terms({"v_meta": {"lambdas": {"segmentation": 0.2}}}) == [
+        "segmentation"
+    ]
+    assert v_model_score_terms({"v_meta": {"lambdas": {"segmentation": 0.0}}}) == []
+    merged = {
+        "merged_from": ["a", "b"],
+        "a": {"v_meta": {"model_score_terms": []}},
+        "b": {"v_meta": {"lambdas": {"segmentation": 0.2}}},
+    }
+    assert v_model_score_terms(merged) == ["segmentation"]
+    assert v_model_score_terms({}) == []
 
 
 def test_weight_report_accounting():
