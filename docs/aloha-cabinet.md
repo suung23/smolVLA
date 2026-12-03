@@ -6,16 +6,16 @@
 
 ## 데이터셋 선택
 
-데이터는 Hugging Face의 `nustina` 계정 아래 **비공개 저장소 6개**로 공유합니다. 팀원은 해당 저장소를 읽을 수 있는 Hugging Face 계정으로 로그인하세요. 아래 저장소 모두 LeRobot용 `v3.0` 태그가 있습니다.
+데이터는 Hugging Face의 `robotvision-vla` 조직 아래 **비공개 저장소 6개**로 공유합니다. 팀원은 조직 초대를 수락하고, 읽기 권한이 있는 본인의 Hugging Face 계정으로 로그인하세요. 아래 저장소 모두 LeRobot용 `v3.0` 태그가 있습니다. [Hugging Face 팀 조직](https://huggingface.co/robotvision-vla)
 
 | 조건 | Hugging Face 저장소 ID | 구성 |
 |---|---|---|
-| `train_clean` | [nustina/aloha-cabinet-v1-train_clean](https://huggingface.co/datasets/nustina/aloha-cabinet-v1-train_clean) | 원본 기준선 65편 |
-| `train_visual` | [nustina/aloha-cabinet-v1-train_visual](https://huggingface.co/datasets/nustina/aloha-cabinet-v1-train_visual) | 원본 41편 + 전체 구간 연기 12편 + 세제병 가림 12편 |
-| `train_action` | [nustina/aloha-cabinet-v1-train_action](https://huggingface.co/datasets/nustina/aloha-cabinet-v1-train_action) | 원본 41편 + noise 8편 + outlier 8편 + temporal shift 8편 |
-| `train_both` | [nustina/aloha-cabinet-v1-train_both](https://huggingface.co/datasets/nustina/aloha-cabinet-v1-train_both) | 원본 41편 + 영상·액션을 함께 변형한 24편. 가림 2종 × 액션 오염 3종에 4편씩 |
-| `validation` | [nustina/aloha-cabinet-v1-validation](https://huggingface.co/datasets/nustina/aloha-cabinet-v1-validation) | 원본 영상·액션 10편 |
-| `test` | [nustina/aloha-cabinet-v1-test](https://huggingface.co/datasets/nustina/aloha-cabinet-v1-test) | 원본 영상·액션 10편 |
+| `train_clean` | [robotvision-vla/aloha-cabinet-v1-train_clean](https://huggingface.co/datasets/robotvision-vla/aloha-cabinet-v1-train_clean) | 원본 기준선 65편 |
+| `train_visual` | [robotvision-vla/aloha-cabinet-v1-train_visual](https://huggingface.co/datasets/robotvision-vla/aloha-cabinet-v1-train_visual) | 원본 41편 + 전체 구간 연기 12편 + 세제병 가림 12편 |
+| `train_action` | [robotvision-vla/aloha-cabinet-v1-train_action](https://huggingface.co/datasets/robotvision-vla/aloha-cabinet-v1-train_action) | 원본 41편 + noise 8편 + outlier 8편 + temporal shift 8편 |
+| `train_both` | [robotvision-vla/aloha-cabinet-v1-train_both](https://huggingface.co/datasets/robotvision-vla/aloha-cabinet-v1-train_both) | 원본 41편 + 영상·액션을 함께 변형한 24편. 가림 2종 × 액션 오염 3종에 4편씩 |
+| `validation` | [robotvision-vla/aloha-cabinet-v1-validation](https://huggingface.co/datasets/robotvision-vla/aloha-cabinet-v1-validation) | 원본 영상·액션 10편 |
+| `test` | [robotvision-vla/aloha-cabinet-v1-test](https://huggingface.co/datasets/robotvision-vla/aloha-cabinet-v1-test) | 원본 영상·액션 10편 |
 
 원본 85편을 에피소드 단위로 **65 / 10 / 10**으로 나눴습니다. 네 학습 조건은 같은 원본 65편을 사용하고, 변형 조건에서 사용할 24편의 원본 ID도 공통입니다. 각 학습 조건은 에피소드당 첫 5프레임을 제외한 **97,175프레임**입니다. Validation과 test는 각각 **15,000프레임**입니다.
 
@@ -37,7 +37,7 @@ LeRobot 0.7 계열의 데이터셋 기능과 PyAV가 설치된 환경에서 실�
 
 ```bash
 hf auth login
-export ALOHA_HF_OWNER="nustina"
+export ALOHA_HF_OWNER="robotvision-vla"
 export ALOHA_VARIANT="train_clean"
 export ALOHA_REPO_ID="${ALOHA_HF_OWNER}/aloha-cabinet-v1-${ALOHA_VARIANT}"
 ```
