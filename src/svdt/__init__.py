@@ -1,4 +1,4 @@
-"""Demonstration-trust weighted SmolVLA training.
+"""Demonstration-trust weighted policy training (ACT by default, or SmolVLA).
 
 Public surface is deliberately thin: everything is reachable through
 :mod:`svdt.cli` so that download / inspect / split / corrupt / score / train /

@@ -194,6 +194,7 @@ def test_act_plan_trains_from_scratch_without_reading_a_checkpoint(config):
 
     config.policy.type = "act"
     config.policy.pretrained_path = None
+    config.policy.chunk_size = None  # unset: must not fall back to a checkpoint read
     plan = build_training_plan(config, train_episodes=[0, 1])
     assert plan.chunk_size is None
     assert any("trained from scratch" in note for note in plan.notes)
@@ -211,6 +212,22 @@ def test_weighting_an_unsupported_policy_fails_before_planning(config):
         build_training_plan(config, train_episodes=[0])
     config.weighting.method = "uniform"  # the baseline uses the policy's own loss
     build_training_plan(config, train_episodes=[0])
+
+
+def test_default_policy_is_act_from_scratch():
+    from pathlib import Path
+
+    from svdt.config import Config, load_config
+
+    root = Path(__file__).resolve().parents[1]
+    for policy in (Config().policy, load_config([root / "configs/base.yaml"]).policy):
+        assert (policy.type, policy.pretrained_path, policy.chunk_size) == ("act", None, 50)
+    smolvla = load_config([root / "configs/train/cabinet_smolvla.yaml"]).policy
+    assert (smolvla.type, smolvla.pretrained_path, smolvla.chunk_size) == (
+        "smolvla",
+        "lerobot/smolvla_base",
+        None,
+    )
 
 
 def test_cabinet_act_config_loads():

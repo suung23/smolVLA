@@ -389,7 +389,7 @@ class WeightingConfig:
     #: hard_filter only: transitions with raw trust below this are dropped.
     hard_filter_threshold: float = 0.5
 
-    #: How a per-transition score maps onto a SmolVLA action chunk.
+    #: How a per-transition score maps onto a policy's action chunk.
     #: "anchor" (default): the chunk inherits the score of its anchor
     #: transition t. "chunk_mean"/"chunk_min": aggregate over the chunk's
     #: non-padding steps. Documented in README.
@@ -543,16 +543,16 @@ class PolicyConfig:
     chunks.
     """
 
-    type: str = "smolvla"
+    type: str = "act"
     #: Checkpoint to fine-tune. ``None`` trains from scratch (ACT has no
     #: pretrained policy checkpoint; its ResNet backbone still starts from
-    #: ImageNet weights).
-    pretrained_path: str | None = "lerobot/smolvla_base"
+    #: ImageNet weights). SmolVLA uses ``lerobot/smolvla_base``.
+    pretrained_path: str | None = None
     revision: str | None = None
-    #: Read from the checkpoint's ``config.json`` when None. Verified value for
-    #: ``lerobot/smolvla_base`` is 50.
-    chunk_size: int | None = None
-    n_action_steps: int | None = None
+    #: 50 matches SmolVLA's horizon (ACT's own default is 100). ``None`` reads
+    #: it from the checkpoint's ``config.json``; ``lerobot/smolvla_base`` is 50.
+    chunk_size: int | None = 50
+    n_action_steps: int | None = 50
     device: str = "auto"
     use_amp: bool = False
     #: Extra PreTrainedConfig overrides, forwarded to LeRobot verbatim.
@@ -564,7 +564,7 @@ class TrainConfig:
     steps: int = 20_000
     batch_size: int = 8
     num_workers: int = 2
-    lr: float | None = None  # None -> checkpoint default
+    lr: float | None = None  # None -> the policy's own default
     seed: int = 1000
     log_freq: int = 100
     save_freq: int = 5_000

@@ -1,12 +1,12 @@
 ﻿# Selective robot vision data modeling
 
-LeRobot demonstration data를 대상으로 영상 가시성과 행동 기록 신뢰도를 transition 단위로 평가하고, 선택적 가중치를 SmolVLA 학습에 적용하는 실험 코드입니다.
+LeRobot demonstration data를 대상으로 영상 가시성과 행동 기록 신뢰도를 transition 단위로 평가하고, 선택적 가중치를 정책 학습에 적용하는 실험 코드입니다. 기본 정책은 ACT(처음부터 학습)이고, SmolVLA도 설정으로 선택할 수 있습니다.
 
 ## 설치
 
 ```bash
 pip install -e .
-pip install -e ".[lerobot]"       # 실제 LeRobot 데이터와 SmolVLA 학습
+pip install -e ".[lerobot]"       # 실제 LeRobot 데이터와 ACT/SmolVLA 학습
 pip install -e ".[segmentation]"  # prompted segmentation 모델
 pip install -e ".[dev]"           # 개발 도구
 ```
@@ -28,8 +28,8 @@ svdt download -c configs/dataset/cabinet.yaml --yes
 ```bash
 svdt env
 svdt score -c configs/dataset/cabinet.yaml -c configs/weighting/combined.yaml
-svdt train -c configs/train/cabinet_smolvla.yaml --dry-run
-svdt train -c configs/train/cabinet_act.yaml --dry-run      # ACT (처음부터 학습)
+svdt train -c configs/train/cabinet_act.yaml --dry-run      # ACT (기본, 처음부터 학습)
+svdt train -c configs/train/cabinet_smolvla.yaml --dry-run  # SmolVLA (smolvla_base 미세조정)
 ```
 
 합성 smoke 설정은 `configs/train/synthetic_smoke.yaml`에서 확인할 수 있습니다. 데이터셋별 사실과 실행 절차는 [docs/datasets.md](docs/datasets.md)를 참고하세요.

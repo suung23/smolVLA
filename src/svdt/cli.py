@@ -7,7 +7,7 @@
     svdt corrupt                  generate corruption variants + manifest
     svdt score                    compute v_t / c_t and write a score sidecar
     svdt weights                  derive w_t and report the weight distribution
-    svdt train                    SmolVLA fine-tuning (or the reference trainer)
+    svdt train                    ACT / SmolVLA training (or the reference trainer)
     svdt eval                     offline metrics, score AUROC, rollout support
     svdt viz                      mask overlays and score timelines
     svdt check-leakage            prove no episode leaks across splits
@@ -1121,7 +1121,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", help="observation JSONL output path")
     p.set_defaults(func=cmd_confidence_score)
 
-    p = sub.add_parser("train", help="fine-tune SmolVLA, or run the reference trainer")
+    p = sub.add_parser("train", help="train ACT (default) or SmolVLA, or run the reference trainer")
     _add_config_args(p)
     p.add_argument("--train-backend", choices=["lerobot", "reference"], default=None)
     p.add_argument("--backend", default="auto", help="dataset backend")

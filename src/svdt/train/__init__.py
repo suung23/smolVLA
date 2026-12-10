@@ -1,4 +1,4 @@
-"""Training entry points: the real SmolVLA path and a torch-free reference."""
+"""Training entry points: the real LeRobot path (ACT or SmolVLA) and a torch-free reference."""
 
 from .reference import ReferenceTrainer, run_reference_training
 from .smolvla import SmolVLATrainingPlan, build_training_plan, run_lerobot_training

@@ -97,11 +97,16 @@ split:
   test_corruption_is_eval_only: true
 
 policy:
-  type: smolvla
-  pretrained_path: lerobot/smolvla_base
+  # ACT trained from scratch (ResNet18 backbone from ImageNet). SmolVLA stays
+  # available: see configs/train/cabinet_smolvla.yaml.
+  type: act
+  pretrained_path: null      # no policy checkpoint; set one to fine-tune
   # Pin this to the sha reported by `svdt inspect` for a reproducible run.
   revision: null
-  chunk_size: null           # read from the checkpoint config.json
+  # ACT's own default is 100. 50 keeps the factorized horizon (H = 50, 1 s at
+  # 50 fps) the same as SmolVLA's. null reads it from the checkpoint config.json.
+  chunk_size: 50
+  n_action_steps: 50
   device: auto
 
 train:

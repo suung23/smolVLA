@@ -7,8 +7,12 @@
 defaults:
   [../dataset/cabinet.yaml, ../weighting/combined.yaml, ../corruptions/default.yaml]
 policy:
+  # The default policy is ACT (configs/base.yaml); this file selects SmolVLA.
+  type: smolvla
   pretrained_path: lerobot/smolvla_base
   revision: null
+  chunk_size: null       # read from the checkpoint config.json (50)
+  n_action_steps: null
 train:
   steps: 30000
   batch_size: 4          # three 480x640 cameras per sample

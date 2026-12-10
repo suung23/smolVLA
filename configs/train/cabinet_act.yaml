@@ -1,4 +1,5 @@
-# Cabinet training with ACT instead of SmolVLA.
+# Cabinet training with ACT, the default policy. The policy block repeats the
+# base.yaml defaults so this file reads on its own.
 #
 # ACT has no pretrained policy checkpoint: it trains from scratch, with only its
 # ResNet18 backbone starting from ImageNet weights. It takes no language input,

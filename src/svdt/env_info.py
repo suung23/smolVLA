@@ -266,7 +266,7 @@ def summarize() -> str:
     caps = []
     caps.append("scoring/corruption/weighting (numpy only): available")
     caps.append(
-        "SmolVLA training: "
+        "policy training (ACT / SmolVLA): "
         + ("available" if (t.get("importable") and lr.get("importable")) else "UNAVAILABLE (needs importable torch + lerobot)")
     )
     return "\n".join(lines + ["", "capabilities:"] + [f"  - {c}" for c in caps])

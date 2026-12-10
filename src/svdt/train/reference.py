@@ -1,6 +1,6 @@
 """Torch-free reference trainer.
 
-Not a replacement for SmolVLA. Its job is to exercise, end to end and on any
+Not a replacement for ACT or SmolVLA. Its job is to exercise, end to end and on any
 machine, the parts of the pipeline that are easy to get wrong:
 
 * the dataloader's transition identity (``episode_index`` / ``frame_index``),

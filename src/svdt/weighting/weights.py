@@ -279,7 +279,7 @@ def _factorized_weights(
 
        w_{i,k} = w^{obs}_{t_i} \cdot w^{act}_{t_i + k}
 
-    A SmolVLA sample conditions on the single frame ``t`` and supervises the
+    An ACT or SmolVLA sample conditions on the single frame ``t`` and supervises the
     actions ``t .. t+H-1``. The frame's quality (``v``, ``q_perception``,
     mixed by ``beta_visibility``/``beta_perception``) therefore scales the
     whole chunk, while each recorded action's reliability ``c`` scales only its
@@ -345,9 +345,9 @@ def chunk_weights(
     chunk_member_weights: np.ndarray | None = None,
     pad_mask: np.ndarray | None = None,
 ) -> np.ndarray:
-    r"""Map per-transition weights onto SmolVLA action-chunk samples.
+    r"""Map per-transition weights onto action-chunk samples (ACT, SmolVLA).
 
-    A SmolVLA training sample anchored at ``t`` supervises the chunk
+    A training sample anchored at ``t`` supervises the chunk
     ``a_t ... a_{t+H-1}``, so one sample has one weight but ``H`` scored
     transitions behind it. Three documented conventions:
 

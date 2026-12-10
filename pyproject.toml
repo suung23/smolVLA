@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "svdt"
 version = "0.1.0"
-description = "Demonstration-trust weighted SmolVLA training: video visibility + action reliability based selective weighting"
+description = "Demonstration-trust weighted ACT/SmolVLA training: video visibility + action reliability based selective weighting"
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
@@ -21,7 +21,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# Real LeRobot dataset / SmolVLA training path. Pinned to the version whose
+# Real LeRobot dataset / ACT and SmolVLA training path. Pinned to the version whose
 # API this repo was written against (verified 2026-10-06).
 lerobot = [
   "lerobot[dataset,training]==0.6.1",

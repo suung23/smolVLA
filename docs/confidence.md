@@ -41,7 +41,7 @@ The earlier formula, `0.30*q_object + 0.25*q_gripper + 0.20*q_segmentation + 0.2
     svdt score -c configs/dataset/cabinet.yaml --backend local --all-episodes --stride 5 \
         -o visibility.segmentation.backend=prompted
     svdt confidence-score -c configs/dataset/cabinet.yaml
-    svdt train -c configs/train/cabinet_smolvla.yaml -o weighting.method=perception_reliability
+    svdt train -c configs/train/cabinet_act.yaml -o weighting.method=perception_reliability
 
 For Grounding DINO, set `visibility.segmentation.params.score_threshold` below `box_threshold`, for example 0.05. Weak boxes then still leave a raw score instead of vanishing into `not_detected`.
 
@@ -49,13 +49,13 @@ Supported weighting methods are `perception_only`, `visibility_perception`, `per
 
 ## Factorized weighting
 
-A SmolVLA sample conditions on one frame t and supervises the H = 50 actions t … t+H−1. `factorized` (`configs/weighting/factorized.yaml`) therefore weights each chunk step on its own:
+An ACT or SmolVLA sample conditions on one frame t and supervises the H = 50 actions t … t+H−1. `factorized` (`configs/weighting/factorized.yaml`) therefore weights each chunk step on its own:
 
     w[i,k] = w_obs(t_i) · w_act(t_i + k)
     w_obs  = clip((beta_visibility·v + beta_perception·q) / (beta_visibility + beta_perception), w_min, 1)
     w_act  = clip(c, w_min, 1)
 
-The quality of the observed frame scales the whole chunk. Each recorded action's reliability scales only its own step. The loss is the element-pooled weighted mean of SmolVLA's (B, H, D) flow-matching error. With every weight 1 it equals LeRobot's `reduction="mean"` loss exactly.
+The quality of the observed frame scales the whole chunk. Each recorded action's reliability scales only its own step. The loss is the element-pooled weighted mean of the policy's (B, H, D) action error: L1 for ACT (the default policy), flow-matching error for SmolVLA. With every weight 1 it equals the policy's own mean loss exactly.
 
 This method needs svdt's training loop. LeRobot's own sample-weighting hook accepts only (B,) weights. The loop supports SmolVLA and ACT (`configs/train/cabinet_act.yaml`). For ACT the weights apply to its (B, H, D) L1 action error; the CVAE KL term is added unweighted, so with every weight 1 the loss equals `ACTPolicy.forward` (`tests/test_act_loss_adapter.py`). `tests/test_smolvla_parity.py` checks svdt's element-wise loss against `SmolVLAPolicy.forward` on the real checkpoint. It is opt-in with `SVDT_SMOLVLA_PARITY=1`.
 

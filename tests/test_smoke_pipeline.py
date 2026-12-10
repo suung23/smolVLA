@@ -52,8 +52,8 @@ def workspace(tmp_path, config):
             seed=2,
         ),
     ]
-    # Pinned so the plan can be resolved offline; `svdt inspect` reads the real
-    # value (50 for lerobot/smolvla_base) from the checkpoint config.
+    # The default (ACT) pins it; kept explicit so the plan never needs the
+    # network to read a checkpoint config.
     config.policy.chunk_size = 50
     config.paths.manifest_dir = str(tmp_path)
     config.paths.sidecar_root = str(tmp_path / "sidecars")
@@ -192,7 +192,9 @@ def test_train_records_a_plan_even_without_torch(workspace, capsys):
         "--dry-run",
     )
     assert plan["status"] == "dry_run"
-    assert plan["plan"]["policy"]["pretrained_path"] == "lerobot/smolvla_base"
+    assert plan["plan"]["policy"]["type"] == "act"
+    assert plan["plan"]["policy"]["pretrained_path"] is None
+    assert plan["plan"]["policy"]["chunk_size"] == 50
     assert plan["plan"]["weighting"]["uses_weighter"] is False
     written = read_json(Path(plan["output_dir"]) / "train_plan.json")
     assert "requirements" in written

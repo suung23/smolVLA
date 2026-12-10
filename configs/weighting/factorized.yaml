@@ -2,10 +2,11 @@
 #   w[i,k] = w_obs(t_i) * w_act(t_i + k),  k = 0 .. H-1
 #   w_obs = clip((beta_v*v + beta_p*q_perception) / (beta_v + beta_p), w_min, 1)
 #   w_act = clip(c, w_min, 1)
-# A SmolVLA sample sees only frame t but supervises H future actions, so the
+# An ACT or SmolVLA sample sees only frame t but supervises H future actions, so the
 # frame's quality scales the whole chunk and each action's reliability scales
-# only its own step. Needs svdt's training loop (element-wise SmolVLA loss);
-# with every weight 1 it reduces exactly to LeRobot's reduction="mean" loss.
+# only its own step. Needs svdt's training loop (element-wise policy loss);
+# with every weight 1 it reduces exactly to the policy's own mean loss (for
+# ACT the KL term is added unweighted).
 # Tune the betas and w_min on validation episodes only.
 weighting:
   method: factorized
