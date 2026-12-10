@@ -1,6 +1,6 @@
 # ---- data & model artifacts (never commit) ----
-data/
-datasets/
+/data/
+/datasets/
 cache/
 .cache/
 hf_cache/

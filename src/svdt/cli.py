@@ -15,6 +15,9 @@
     svdt policy-eval              offline action-chunk error of a checkpoint on val/test
     svdt compare                  paired per-episode comparison of two policy-eval reports
     svdt paired-eval              score change vs the clean copy of the same frame (v1 repos)
+    svdt detector-check           run the prompted detector on a few frames per camera, save overlays
+    svdt sweep PLAN               train + evaluate every (condition x method x seed) of a plan
+    svdt aggregate PLAN           result tables of a sweep (mean, CI, paired difference to baseline)
     svdt viz                      mask overlays and score timelines
     svdt check-leakage            prove no episode leaks across splits
 
@@ -1176,6 +1179,112 @@ def cmd_paired_eval(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_detector_check(args: argparse.Namespace) -> int:
+    """Overlays + detection stats from a few frames, before scoring everything."""
+    from .eval.detector_check import occlusion_windows, pick_check_episodes, run_detector_check
+    from .scoring.segmentation import make_segmentation_backend
+
+    cfg = _load(args)
+    seg = cfg.visibility.segmentation
+    if seg.backend == "null":
+        raise ValueError(
+            "visibility.segmentation.backend is 'null': there is no detector to check. "
+            "Use a config with backend: prompted (e.g. configs/dataset/cabinet_v1_train_visual.yaml)"
+        )
+    if args.episodes:
+        episodes: dict[str, list[int]] = {}
+        for item in args.episodes.split(","):
+            kind, _, ep = item.partition("=")
+            episodes.setdefault(kind.strip(), []).append(int(ep))
+    else:
+        map_path = Path(cfg.dataset.root or "") / "source_episode_map.json"
+        if not map_path.exists():
+            raise FileNotFoundError(f"{map_path} not found; pass --episodes clean=0,object=11,...")
+        episodes = pick_check_episodes(json.loads(map_path.read_text(encoding="utf-8")))
+    manifest = read_json(_corruption_manifest_path(cfg))
+    windows = occlusion_windows(manifest if isinstance(manifest, dict) else None)
+
+    wanted = sorted({e for eps in episodes.values() for e in eps})
+    source = _make_source(cfg, backend=args.backend, episodes=wanted)
+    try:
+        cameras = args.cameras or list(source.schema.camera_keys)
+        backend = make_segmentation_backend(seg, dataset_id=source.dataset_id)
+        lengths = [source.episode_length(e) for e in source.episode_indices()]
+        report = run_detector_check(
+            source,
+            backend,
+            episodes=episodes,
+            cameras=cameras,
+            out_dir=args.out or Path(cfg.paths.outputs_root) / "detector_check" / cfg.dataset.name,
+            n_frames=args.frames,
+            windows=windows,
+            full_frames_per_camera=int(sum(lengths) / max(1, len(lengths)) * args.episodes_per_condition),
+            scoring_stride=args.stride,
+            box_threshold=seg.params.get("box_threshold"),
+        )
+    finally:
+        source.close()
+    report["segmentation"] = {"backend": seg.backend, "params": dict(seg.params), "prompts": seg.prompts}
+    out = Path(report["sheets"][0]).parent / "detector_check.json" if report["sheets"] else Path(args.out or ".") / "detector_check.json"
+    write_json(out, report)
+    _emit({"report": str(out), "sheets": len(report["sheets"]), "throughput": report["throughput"], "full_scoring_estimate": report["full_scoring_estimate"]})
+    return 0
+
+
+def cmd_sweep(args: argparse.Namespace) -> int:
+    """Run a sweep plan; resumable (finished steps are skipped)."""
+    from .sweep import expand_plan, load_plan, run_sweep
+
+    plan = load_plan(args.plan)
+    runs = expand_plan(plan, only=args.only)
+    pending = [(r.name, r.pending_steps()) for r in runs]
+    if args.dry_run:
+        config_errors = {}
+        for r in runs:
+            try:
+                load_config(r.configs, r.overrides + [f"train.seed={r.seed}"])
+            except Exception as exc:  # report every broken run, not just the first
+                config_errors[r.name] = f"{type(exc).__name__}: {exc}"
+        _emit(
+            {
+                "sweep": plan["name"],
+                "runs": len(runs),
+                "config_errors": config_errors,
+                "pending": {name: steps for name, steps in pending if steps},
+                "example_train_command": " ".join(runs[0].train_command()) if runs else None,
+            }
+        )
+        return 0
+    gpus = [g.strip() for g in args.gpus.split(",")] if args.gpus else [None]
+    results = run_sweep(runs, gpus)
+    failed = [r for r in results if r["status"].startswith("failed")]
+    _emit({"sweep": plan["name"], "runs": len(results), "failed": failed})
+    return 1 if failed else 0
+
+
+def cmd_aggregate(args: argparse.Namespace) -> int:
+    """Tables of a sweep: per (condition, method) MAE with CI and paired differences."""
+    from .eval.aggregate import aggregate_runs, collect_runs, markdown_tables
+    from .sweep import load_plan
+
+    target = Path(args.plan)
+    if target.is_file():
+        plan = load_plan(target)
+        sweep_dir = Path(plan["output_root"]) / str(plan["name"])
+        conditions = list(plan["conditions"])
+    else:
+        sweep_dir, conditions = target, None
+    report = aggregate_runs(collect_runs(sweep_dir, split=args.split), baseline=args.baseline)
+    report["split"] = args.split
+    out = Path(args.out or sweep_dir / f"aggregate_{args.split}.json")
+    write_json(out, report)
+    md = markdown_tables(report, conditions=conditions)
+    out.with_suffix(".md").write_text(md, encoding="utf-8")
+    print(md)
+    _emit({"report": str(out), "markdown": str(out.with_suffix(".md")), "runs_without_results": report["runs_without_results"]})
+    return 0
+
+
 def cmd_viz(args: argparse.Namespace) -> int:
     from .scoring.segmentation import make_segmentation_backend
     from .scoring.sidecar import load_sidecar
@@ -1478,6 +1587,31 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--out")
     p.set_defaults(func=cmd_paired_eval)
+
+    p = sub.add_parser("detector-check", help="run the prompted detector on a few frames per camera")
+    _add_config_args(p)
+    p.add_argument("--backend", default="auto", help="dataset backend")
+    p.add_argument("--episodes", help="kind=episode list, e.g. clean=0,steam=1,object=11 (default: from the episode map)")
+    p.add_argument("--cameras", nargs="*", help="default: every camera of the dataset")
+    p.add_argument("--frames", type=int, default=8, help="frames per episode and camera")
+    p.add_argument("--stride", type=int, default=5, help="scoring stride used for the time estimate")
+    p.add_argument("--episodes-per-condition", type=int, default=65, help="for the time estimate")
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_detector_check)
+
+    p = sub.add_parser("sweep", help="train + evaluate every run of a sweep plan (resumable)")
+    p.add_argument("plan", help="sweep plan YAML, e.g. configs/sweeps/e2_priority1.yaml")
+    p.add_argument("--gpus", help="comma-separated GPU ids, one run per GPU at a time (e.g. 2,3)")
+    p.add_argument("--only", nargs="*", help="keep runs whose name contains one of these")
+    p.add_argument("--dry-run", action="store_true", help="list runs and pending steps only")
+    p.set_defaults(func=cmd_sweep)
+
+    p = sub.add_parser("aggregate", help="result tables of a sweep")
+    p.add_argument("plan", help="sweep plan YAML or the sweep output directory")
+    p.add_argument("--split", default="test", choices=["val", "test"])
+    p.add_argument("--baseline", default="uniform")
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_aggregate)
 
     p = sub.add_parser("viz", help="mask overlays and score timelines")
     _add_config_args(p)

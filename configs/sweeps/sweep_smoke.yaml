@@ -1,0 +1,13 @@
+# Checks the sweep machinery itself on a GPU: 2 methods x 2 seeds, 200 steps,
+# evaluation limited to a few batches. Not an experiment.
+name: sweep_smoke
+output_root: outputs/sweeps
+base: [configs/train/cabinet_v1_act.yaml]
+overrides: [train.steps=200, train.save_freq=200, train.log_freq=50]
+eval: {splits: [test], stride: 50}
+seeds: [1000, 1001]
+conditions:
+  both: {configs: [configs/dataset/cabinet_v1_train_both.yaml]}
+methods:
+  uniform: {configs: [configs/weighting/uniform.yaml], overrides: [selective_input.gating=off]}
+  small_loss: {configs: [configs/weighting/small_loss.yaml], overrides: [selective_input.gating=off, weighting.small_loss_warmup_steps=50]}

@@ -82,11 +82,22 @@ def make_segmentation_backend(
         return backend
 
     if cfg.backend == "prompted":
+        # `reason` documents a null backend; a config that inherits it and
+        # switches to prompted must not hand it to the detector as a kwarg.
+        params.pop("reason", None)
         segmenter = params.pop("segmenter", "transformers_zero_shot")
+        # Only prompted roles are run. A role with no prompt (e.g. `goal` for
+        # the cabinet task) is absent from every result, which the scorers
+        # read as no evidence -- the same as the null backend for that role.
+        prompted_roles = tuple(r for r in wanted if r in cfg.prompts)
+        if not prompted_roles:
+            raise ValueError(
+                f"segmentation.prompts has no prompt for any of the roles {list(wanted)}"
+            )
         return PromptedSegmentationBackend(
             segmenter=segmenter,
             prompts=cfg.prompts,
-            roles=wanted,
+            roles=prompted_roles,
             min_area_px=int(params.pop("min_area_px", 4)),
             single_blob=bool(params.pop("single_blob", True)),
             params=params,

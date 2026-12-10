@@ -191,6 +191,14 @@ svdt compare outputs/eval/policy_eval__<runA>__test.json outputs/eval/policy_eva
 
 # 깨끗한 쌍 비교(E4): 오염 프레임의 점수 − train_clean의 같은 원본 프레임 점수
 svdt paired-eval -c configs/dataset/cabinet_v1_train_visual.yaml
+
+# 점수 산출 전 detector 확인 (overlay + 검출률 + 산출 시간 추정)
+svdt detector-check -c configs/dataset/cabinet_v1_train_visual.yaml
+
+# 여러 run 한꺼번에: 조건 × 방법 × seed, GPU에 나눠 학습 + 평가 (이어서 실행 가능)
+svdt sweep configs/sweeps/e2_priority1.yaml --dry-run
+svdt sweep configs/sweeps/e2_priority1.yaml --gpus 0,1,2,3
+svdt aggregate configs/sweeps/e2_priority1.yaml     # 평균 ± CI, uniform과의 paired 차이
 ```
 
 `policy-eval`은 프레임마다 policy가 예측한 chunk 전체를 기록된 action과 데이터셋 단위(관절 라디안)로 비교합니다. 출력에는 전체 MAE, 첫 step MAE, gripper/arm MAE, horizon별 MAE, 에피소드별 MAE와 bootstrap CI가 들어 있습니다. `compare`는 두 결과를 에피소드 단위로 짝지어 차이의 95% CI를 냅니다. 실행마다 `-o train.output_dir=...`를 다르게 주어야 결과가 덮어써지지 않습니다.
@@ -232,14 +240,17 @@ src/svdt/
   weighting/   weights (샘플·factorized·oracle·shuffle·small-loss), selective (C3: 카메라 신뢰도·gate·가중),
                loss, sample_weighter
   train/       svdt 학습 루프 (ACT/SmolVLA, 단계별 가중 + 카메라 gate), reference trainer
+  sweep.py     plan → 조건 × 방법 × seed run, GPU 분배, 이어서 실행
   eval/        score_eval (AUROC), confidence, metrics, rollout (gym-aloha closed loop),
-               policy_eval (offline chunk 오차, paired 비교), paired (깨끗한 쌍과의 점수 차이)
+               policy_eval (offline chunk 오차, paired 비교), paired (깨끗한 쌍과의 점수 차이),
+               detector_check (점수 산출 전 detector 확인), aggregate (sweep 결과 표)
 configs/
   dataset/     cabinet.yaml, cabinet_v1*.yaml (팀 v1), aloha_sim_*.yaml (benchmark)
   corruptions/ default, strength_sweep, v1_sim (v1 레시피의 sim 재현)
   weighting/   uniform … factorized, selective, selective_gate_only, camera_dropout_random,
                oracle, small_loss, factorized_shuffled
   train/       cabinet_act, cabinet_smolvla, cabinet_v1_act, sim_insertion_act
+  sweeps/      e2_priority1, e2_priority2_3, e2_scorefree, sweep_smoke (`svdt sweep`용 plan)
 ```
 
 ---
@@ -247,8 +258,8 @@ configs/
 ## 7. 현재 상태와 한계
 
 **검증된 것**
-- 테스트 210개가 통과합니다(로컬, lerobot 없이). GPU 서버에서는 lerobot이 필요한 테스트까지 216개가 통과했습니다. 12개는 lerobot이 필요해 건너뜁니다.
-  - 새 테스트 34개가 다루는 범위: 깨끗한 쌍 짝짓기와 통제, 평가 리포트의 학습 방법 표기, 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry, oracle·shuffled·small-loss 가중, offline 평가의 오차 집계와 paired 비교
+- 테스트 222개가 통과합니다(로컬, lerobot 없이). GPU 서버에서는 lerobot이 필요한 테스트까지 216개가 통과했습니다. 12개는 lerobot이 필요해 건너뜁니다.
+  - 새 테스트 46개가 다루는 범위: detector 확인(에피소드 선택, 검출 통계, 프롬프트 없는 역할 처리), sweep(plan 전개, GPU 분배, 이어서 실행, 실패 격리)과 집계(crossed bootstrap, McNemar), 깨끗한 쌍 짝짓기와 통제, 평가 리포트의 학습 방법 표기, 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry, oracle·shuffled·small-loss 가중, offline 평가의 오차 집계와 paired 비교
 - v1 데이터 6개 저장소를 모두 받았습니다(학습 조건마다 65편 / 97,175프레임). 정답 복원 결과는 팀 문서의 수치(17,940 / 450 / 15 / 150)와 일치합니다.
 
 **GPU에서 확인한 것과 아직 안 한 것** (2026-12-10, AWS `g5.2xlarge`)
@@ -264,6 +275,6 @@ configs/
 **아직 없는 것 (다음 작업)**
 1. **LIBERO closed-loop**: 카메라 2대로 C3의 closed-loop 검증. lerobot 0.6.1의 `libero` env를 쓰며 Linux 전용입니다.
 
-GPU 작업은 AWS EC2에서 돌립니다. 서버 구성과 절차는 [docs/aws-gpu.md](docs/aws-gpu.md)에 있습니다. 2026-12-10에 이 절차로 GPU smoke를 돌렸고, 학습 루프(uniform, small-loss, 카메라 gate)와 `policy-eval`·`compare`가 실제로 동작함을 확인했습니다.
+GPU 작업은 공용 H100 서버([docs/h100.md](docs/h100.md)) 또는 AWS EC2([docs/aws-gpu.md](docs/aws-gpu.md))에서 돌립니다. AWS 절차는 2026-12-10에 이 절차로 GPU smoke를 돌렸고, 학습 루프(uniform, small-loss, 카메라 gate)와 `policy-eval`·`compare`가 실제로 동작함을 확인했습니다.
 
 세부 문서: [docs/confidence.md](docs/confidence.md), [docs/datasets.md](docs/datasets.md), [docs/aloha-cabinet.md](docs/aloha-cabinet.md)

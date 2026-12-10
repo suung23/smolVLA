@@ -17,6 +17,22 @@
 
 defaults: [cabinet.yaml]
 
+# Object evidence comes from a prompted detector (Grounding DINO tiny, box-level
+# masks), per camera. Without it q_perception and the per-camera confidences
+# the selective gate reads would be empty. Check what it detects first:
+#   svdt detector-check -c configs/dataset/cabinet_v1_train_visual.yaml
+visibility:
+  segmentation:
+    backend: prompted
+    params:
+      segmenter: transformers_zero_shot
+      detector_model: IDEA-Research/grounding-dino-tiny
+      device: auto
+      box_threshold: 0.3
+      # record sub-threshold per-prompt scores too, so a weakly seen pot
+      # still yields a (low) confidence instead of nothing
+      score_threshold: 0.05
+
 dataset:
   revision: v3.0
   split_source: repo

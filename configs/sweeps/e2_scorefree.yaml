@@ -1,0 +1,18 @@
+# The E2 methods that need no score sidecar, on all four conditions
+# (uniform and small_loss x 4 x 3 seeds = 24 runs). They can run while scoring
+# is still in progress.
+# All E2 plans share one sweep directory (outputs/sweeps/e2): a run finished
+# by one plan is skipped by the others, and `svdt aggregate` sees all of them.
+name: e2
+output_root: outputs/sweeps
+base: [configs/train/cabinet_v1_act.yaml]
+eval: {splits: [test], stride: 5}
+seeds: [1000, 1001, 1002]
+conditions:
+  both: {configs: [configs/dataset/cabinet_v1_train_both.yaml]}
+  clean: {configs: [configs/dataset/cabinet_v1_train_clean.yaml]}
+  visual: {configs: [configs/dataset/cabinet_v1_train_visual.yaml]}
+  action: {configs: [configs/dataset/cabinet_v1_train_action.yaml]}
+methods:
+  uniform: {configs: [configs/weighting/uniform.yaml], overrides: [selective_input.gating=off]}
+  small_loss: {configs: [configs/weighting/small_loss.yaml], overrides: [selective_input.gating=off]}

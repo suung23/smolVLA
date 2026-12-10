@@ -113,7 +113,7 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 |---|---|---|---|---|
 | P0-1 | v1 전체 다운로드 | README 3.1 | 6개 저장소, 학습 조건마다 65편 / 97,175프레임 | **완료** |
 | P0-2 | 오염 정답 복원 | `svdt team-manifest` | 수치가 팀 문서와 일치 | **완료** |
-| P0-3 | detector 선택 및 점수 산출 | Grounding DINO (prompted), `score_threshold` 0.05 | 카메라별 `seg_confidence__<role>__<cam>` 열 생성 | 대기 |
+| P0-3 | detector 선택 및 점수 산출 | Grounding DINO (prompted), `score_threshold` 0.05 | 카메라별 `seg_confidence__<role>__<cam>` 열 생성 | **설정 완료, overlay 검토 대기.** v1 설정이 이제 Grounding DINO(`prompted`)를 씁니다(전에는 `null`이라 detector가 돌지 않았음). `svdt detector-check -c configs/dataset/cabinet_v1_train_visual.yaml`로 깨끗한/수증기/가림 에피소드의 카메라별 검출을 눈으로 확인한 뒤 P0-4로 갑니다 |
 | P0-4 | 점수 산출 (4조건) | `svdt score --backend local --all-episodes --stride 5`, `svdt confidence-score` | sidecar 4개, 결측 사유 보고 | 대기 |
 | P0-5 | **코드 구현** (아래 5절) | offline 평가 명령, oracle, shuffled, small-loss | 단위 테스트 통과 | **완료** (GPU 실행은 P0-6) |
 | P0-6 | GPU smoke (승인 후) | ACT 1k step × {uniform, factorized, selective, oracle, small_loss}; `policy-eval --max-batches 2`; `export-variants --episodes 0-3`; `rollout --episodes 2`; SmolVLA parity (`SVDT_SMOLVLA_PARITY=1`) | 오류 없이 끝나고 loss가 감소 | **부분 완료** (2026-12-10, AWS): uniform·small_loss 1k step, small-loss 활성 300 step, 카메라 gate 200 step, `policy-eval`, `compare` 통과. 점수 sidecar가 필요한 factorized·selective·oracle과 export-variants·rollout·SmolVLA parity는 남음. 결과는 [docs/aws-gpu.md](docs/aws-gpu.md) |
@@ -121,6 +121,7 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 
 **실행 환경**
 - 로컬 H100 서버(8 GPU, 공용): py3.12, lerobot 0.6.1, torch 2.7.1+cu126, driver CUDA 12.4.
+- H100 서버 사용 절차: [docs/h100.md](docs/h100.md). 드라이버가 CUDA 12.4라서 torch는 CUDA 12.6 빌드를 씁니다.
 - AWS EC2(ap-northeast-2, SSM, SSO 프로필 `snu-robot-vision`): 절차는 [docs/aws-gpu.md](docs/aws-gpu.md)에 있습니다. 2026-12-10 smoke 후 스택과 버킷을 모두 삭제했습니다. 30k step run 하나는 `g5.2xlarge`에서 약 2–2.5시간으로 추정합니다.
 - gym-aloha와 LIBERO는 Linux에서 돌립니다.
 
@@ -294,11 +295,15 @@ selective_gate_only와 camera_dropout_random은 카메라별 masking 비율이 �
 | 3 | **shuffled 가중**: 방법의 가중치를 transition 사이에서 무작위 순열. 분포와 effective sample size는 그대로 | `-o weighting.shuffle_seed=0` | E2 | 구현 완료 |
 | 4 | **small-loss baseline**: 배치 안 loss 상위 `small_loss_fraction`을 `w_min`으로. 처음 `small_loss_warmup_steps`는 uniform | `weighting/small_loss.yaml` | E2 | 구현 완료, GPU 실행 전 |
 | 5 | **v1의 깨끗한 쌍 비교**: 오염 프레임의 점수 − `train_clean`에 있는 같은 원본 프레임의 점수 | `svdt paired-eval` | E4 | 구현 완료 (점수 산출 후 실행) |
+| 6 | **detector 확인**: 몇 프레임에 detector를 돌려 카메라별 overlay와 검출률, 전체 점수 산출 시간 추정 | `svdt detector-check` | P0-3 | H100에서 실행 완료(2026-12-11). overlay 검토 대기: cam_high 검출률이 수증기·가림에서도 1.0이고, 가려진 pot도 box를 그대로 받음 |
+| 7 | **일괄 실행**: 조건 × 방법 × seed를 GPU에 나눠 학습하고 평가. 끊겨도 이어서 실행 | `svdt sweep configs/sweeps/<plan>.yaml --gpus ...` | E2–E7 | H100에서 `sweep_smoke` 4/4 통과. `e2_scorefree` 24 run 실행 중(2026-12-11) |
+| 8 | **결과 집계**: seed × 에피소드 crossed bootstrap CI, baseline과의 paired 차이, oracle 격차 해소율, rollout McNemar | `svdt aggregate` | E2–E7 | 구현 완료 |
 
 주의할 점:
 - oracle은 `dataset.corruption_manifest`가 가리키는 정답을 읽습니다. `train_clean`에는 정답이 없으므로 oracle을 돌리지 않습니다(uniform과 같습니다).
 - sim 변형의 복합 오염은 oracle이 해당 구간을 영상·행동 두 축 모두 오염으로 처리합니다. manifest에 축별 프레임 목록이 없기 때문입니다.
-- 실행마다 `-o train.output_dir=outputs/train/<조건>__<방법>__s<seed>`처럼 출력 폴더를 따로 줍니다. 평가 결과 파일 이름이 이 폴더 이름에서 만들어집니다.
+- `svdt sweep`을 쓰면 출력 폴더(`outputs/sweeps/<plan 이름>/<조건>__<방법>__s<seed>/`)와 평가 파일이 자동으로 정해집니다. E2 plan 세 개(`e2_priority1`, `e2_priority2_3`, `e2_scorefree`)는 같은 폴더 `outputs/sweeps/e2`를 써서, 한 plan에서 끝난 run은 다른 plan에서 건너뜁니다.
+- 점수 산출이 끝나기 전에도 `e2_scorefree`(uniform, small_loss)는 돌릴 수 있습니다.
 
 ---
 

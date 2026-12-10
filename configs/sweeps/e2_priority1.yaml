@@ -1,0 +1,23 @@
+# E2 priority 1: train_both x 8 methods x 3 seeds = 24 runs (EXPERIMENTS.md E2).
+# Needs the train_both score sidecar for every method except uniform and small_loss.
+#   svdt sweep configs/sweeps/e2_priority1.yaml --dry-run
+#   svdt sweep configs/sweeps/e2_priority1.yaml --gpus 0,1,2,3
+#   svdt aggregate configs/sweeps/e2_priority1.yaml
+# All E2 plans share one sweep directory (outputs/sweeps/e2): a run finished
+# by one plan is skipped by the others, and `svdt aggregate` sees all of them.
+name: e2
+output_root: outputs/sweeps
+base: [configs/train/cabinet_v1_act.yaml]
+eval: {splits: [test], stride: 5}
+seeds: [1000, 1001, 1002]
+conditions:
+  both: {configs: [configs/dataset/cabinet_v1_train_both.yaml]}
+methods:
+  uniform: {configs: [configs/weighting/uniform.yaml], overrides: [selective_input.gating=off]}
+  combined: {configs: [configs/weighting/combined.yaml], overrides: [selective_input.gating=off]}
+  combined_three_way: {configs: [configs/weighting/combined.yaml], overrides: [weighting.method=combined_three_way, selective_input.gating=off]}
+  factorized: {configs: [configs/weighting/factorized.yaml], overrides: [selective_input.gating=off]}
+  selective: {configs: [configs/weighting/selective.yaml]}
+  oracle: {configs: [configs/weighting/oracle.yaml], overrides: [selective_input.gating=off]}
+  shuffled: {configs: [configs/weighting/factorized_shuffled.yaml], overrides: [selective_input.gating=off]}
+  small_loss: {configs: [configs/weighting/small_loss.yaml], overrides: [selective_input.gating=off]}

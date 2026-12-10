@@ -1,0 +1,21 @@
+# E2 priorities 2 and 3 (21 runs):
+#   train_clean x {uniform, factorized, selective}  -> no loss on clean data?
+#   train_visual, train_action x {uniform, factorized} -> per corruption axis
+# All E2 plans share one sweep directory (outputs/sweeps/e2): a run finished
+# by one plan is skipped by the others, and `svdt aggregate` sees all of them.
+name: e2
+output_root: outputs/sweeps
+base: [configs/train/cabinet_v1_act.yaml]
+eval: {splits: [test], stride: 5}
+seeds: [1000, 1001, 1002]
+conditions:
+  clean: {configs: [configs/dataset/cabinet_v1_train_clean.yaml]}
+  visual: {configs: [configs/dataset/cabinet_v1_train_visual.yaml]}
+  action: {configs: [configs/dataset/cabinet_v1_train_action.yaml]}
+methods:
+  uniform: {configs: [configs/weighting/uniform.yaml], overrides: [selective_input.gating=off]}
+  factorized: {configs: [configs/weighting/factorized.yaml], overrides: [selective_input.gating=off]}
+  selective: {configs: [configs/weighting/selective.yaml]}
+exclude:
+  - {condition: visual, method: selective}
+  - {condition: action, method: selective}
