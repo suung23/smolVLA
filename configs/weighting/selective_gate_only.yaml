@@ -1,0 +1,9 @@
+# Ablation: camera-level masking only, every sample weight 1.
+# Isolates the input-selection effect from the loss weighting.
+weighting:
+  method: uniform
+selective_input:
+  gating: trust
+  threshold: 0.5
+  beta_image_quality: 0.5
+  beta_perception: 0.5

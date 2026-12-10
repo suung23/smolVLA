@@ -18,7 +18,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
-from ..config import WeightingConfig
+from ..config import SelectiveInputConfig, WeightingConfig
 from ..ids import TransitionID, make_keys
 from ..scoring.sidecar import ScoreSidecar
 from .weights import (
@@ -66,7 +66,10 @@ class TrustSampleWeighter:
         chunk_size: int | None = None,
         device: Any = None,
         max_missing_fraction: float = 0.05,
+        selective: SelectiveInputConfig | None = None,
+        cameras: Sequence[str] | None = None,
     ) -> None:
+        """``selective``/``cameras`` are needed only for ``method: selective``."""
         cfg.validate()
         self.cfg = cfg
         self.sidecar = sidecar
@@ -76,14 +79,27 @@ class TrustSampleWeighter:
         self.max_missing_fraction = float(max_missing_fraction)
 
         # Pre-compute the transition weights once; per-batch work is a lookup.
-        self.weights: WeightResult = compute_weights(
-            cfg,
-            keys=sidecar.keys,
-            v=sidecar.v,
-            c=sidecar.c,
-            q_perception=sidecar.q_perception,
-            v_model_score_terms=v_model_score_terms(sidecar.meta),
-        )
+        if cfg.method == "selective":
+            # Same sidecar + same config -> the same keep mask the CameraGate
+            # applies to the inputs, so weights follow the views actually fed.
+            from .selective import camera_trust, selective_weights, trust_keep_mask
+
+            if selective is None:
+                raise ValueError("weighting.method=selective needs the selective_input config")
+            cams = list(selective.cameras or cameras or [])
+            trust = camera_trust(sidecar, cams, selective)
+            self.weights = selective_weights(
+                cfg, sidecar, trust, trust_keep_mask(trust, selective)
+            )
+        else:
+            self.weights = compute_weights(
+                cfg,
+                keys=sidecar.keys,
+                v=sidecar.v,
+                c=sidecar.c,
+                q_perception=sidecar.q_perception,
+                v_model_score_terms=v_model_score_terms(sidecar.meta),
+            )
         self._lookup: dict[str, int] = {str(k): i for i, k in enumerate(sidecar.keys)}
         self._w = np.asarray(self.weights.w, dtype=np.float64)
         self._w_act = (

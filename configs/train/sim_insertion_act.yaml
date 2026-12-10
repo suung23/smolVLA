@@ -1,0 +1,23 @@
+# ACT on the gym-aloha insertion benchmark (closed loop).
+# Train on a mixture written by `svdt export-variants` (see README section 5.2):
+# point dataset.root/repo_id/name at it with -o overrides, e.g.
+#   -o dataset.root=data/sim/insertion_visual -o dataset.repo_id=local/insertion_visual
+#   -o dataset.name=local__insertion_visual -o dataset.split_source=repo
+defaults:
+  [../dataset/aloha_sim_insertion.yaml, ../weighting/factorized.yaml, ../corruptions/v1_sim.yaml]
+policy:
+  type: act
+  pretrained_path: null
+  chunk_size: 50
+  n_action_steps: 50
+train:
+  # LeRobot's ACT reference for this task trains 100k steps at batch 8.
+  steps: 100000
+  batch_size: 8
+  num_workers: 4
+  seed: 1000
+  save_freq: 20000
+  output_dir: outputs/train/sim_insertion_act
+  backend: lerobot
+eval:
+  seeds: [1000, 1001, 1002]

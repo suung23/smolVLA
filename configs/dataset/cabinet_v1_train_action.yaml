@@ -1,0 +1,10 @@
+# v1 condition `train_action`: 41 original + 8 noise + 8 outlier + 8 temporal shift (5 frames).
+defaults: [cabinet_v1.yaml]
+
+dataset:
+  repo_id: robotvision-vla/aloha-cabinet-v1-train_action
+  name: cabinet_v1_train_action
+  root: data/robotvision-vla/aloha-cabinet-v1-train_action
+  # Frame-level ground truth, rebuilt by `svdt team-manifest` from the repo's
+  # source_episode_map.json + build_settings.json (+ comparison with train_clean).
+  corruption_manifest: outputs/corruption_manifest__cabinet_v1_train_action.json

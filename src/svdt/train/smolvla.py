@@ -221,6 +221,32 @@ def make_weighter(
         dataset_id=sidecar.dataset_id,
         chunk_size=chunk_size,
         device=device,
+        selective=cfg.selective_input,
+        cameras=[c.key for c in cfg.dataset.cameras],
+    )
+
+
+def make_camera_gate(cfg: Config, sidecar: ScoreSidecar | None):
+    """The camera-level input gate, or ``None`` when ``gating: off``."""
+    if cfg.selective_input.gating == "off":
+        return None
+    from ..weighting.selective import CameraGate
+
+    return CameraGate(
+        cfg.selective_input,
+        cameras=[c.key for c in cfg.dataset.cameras],
+        sidecar=sidecar,
+        dataset_id=sidecar.dataset_id if sidecar is not None else cfg.dataset.name,
+    )
+
+
+def needs_sidecar(cfg: Config) -> bool:
+    """Weighting or trust-matched camera gating reads the score sidecar."""
+    gating = cfg.selective_input
+    return (
+        cfg.weighting.method != "uniform"
+        or gating.gating == "trust"
+        or (gating.gating == "random" and gating.random_drop_rate is None)
     )
 
 
@@ -262,7 +288,7 @@ def run_lerobot_training(
     after that.
     """
     sidecar: ScoreSidecar | None = None
-    if cfg.weighting.method != "uniform":
+    if needs_sidecar(cfg):
         root = sidecar_root or cfg.paths.sidecar_root
         dataset_id = sidecar_dataset_id or cfg.dataset.name
         sidecar = load_sidecar(root, dataset_id)
@@ -429,10 +455,13 @@ def _run_with_lerobot(
     if cfg.train.lr is not None:
         # One knob for both presets, as `--policy.optimizer_lr` is in lerobot.
         policy_cls_cfg.optimizer_lr = float(cfg.train.lr)
+    # An empty episode list means "every episode of the repo": the team's v1
+    # Hub datasets publish the training split as its own repo.
+    episodes = plan.train_episodes or None
     dataset = LeRobotDataset(
         cfg.dataset.repo_id,
         root=cfg.dataset.root,
-        episodes=plan.train_episodes,
+        episodes=episodes,
         revision=cfg.dataset.revision,
         delta_timestamps=None,
     )
@@ -441,7 +470,7 @@ def _run_with_lerobot(
         dataset = LeRobotDataset(
             cfg.dataset.repo_id,
             root=cfg.dataset.root,
-            episodes=plan.train_episodes,
+            episodes=episodes,
             revision=cfg.dataset.revision,
             delta_timestamps=delta,
         )
@@ -454,6 +483,7 @@ def _run_with_lerobot(
     weighter = make_weighter(
         cfg, sidecar, chunk_size=plan.chunk_size, device=device
     ) if sidecar is not None else None
+    camera_gate = make_camera_gate(cfg, sidecar)
 
     optimizer_cfg = policy_cls_cfg.get_optimizer_preset()
     optimizer = optimizer_cfg.build(policy.get_optim_params())
@@ -509,6 +539,10 @@ def _run_with_lerobot(
             weights, weight_stats = (
                 weighter.compute_batch_weights(batch) if weighter is not None else (None, {"type": "uniform"})
             )
+            if camera_gate is not None:
+                # Camera-level selection: masked views are blanked in [0, 1]
+                # pixel space, before the policy's normaliser sees them.
+                weight_stats.update(camera_gate.apply(batch))
             processed = preprocessor(batch)
             with autocast():
                 if weighter is None:
@@ -590,6 +624,7 @@ def _run_with_lerobot(
             ),
         },
         "weighting": weighter.get_stats() if weighter is not None else {"type": "uniform"},
+        "selective_input": camera_gate.get_stats() if camera_gate is not None else {"gating": "off"},
         "plan": plan.to_dict(),
     }
     write_json(out_dir / "train_result.json", result)

@@ -1,0 +1,16 @@
+# Contribution 3, the proposed method: camera-level selection + factorized weights.
+#   1. u_c(t) per camera from q_image_quality__<cam> and the detector's per-camera score
+#   2. mask camera c in transition t when u_c(t) < threshold (best camera always kept)
+#   3. w[i,k] = clip(mean_{c kept} u_c(t_i)) * clip(c(t_i + k))
+# Tune threshold, betas and w_min on validation episodes only.
+weighting:
+  method: selective
+  w_min: 0.15
+  chunk_alignment: anchor
+selective_input:
+  gating: trust
+  threshold: 0.5
+  beta_image_quality: 0.5
+  beta_perception: 0.5
+  keep_at_least_one: true
+  fill: zero

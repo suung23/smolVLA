@@ -68,7 +68,30 @@ class DatasetConfig:
     license: str | None = None
     homepage: str | None = None
 
+    #: Where the train/val/test split comes from.
+    #: "manifest" (default): one repo, split by ``svdt split`` into
+    #:   ``outputs/split__<name>.json``.
+    #: "repo": the repo *is* the training split (every episode trains), and
+    #:   validation/test live in their own repos, named in ``eval_repos``. This
+    #:   is how the team's ``robotvision-vla/aloha-cabinet-v1-*`` datasets are
+    #:   published.
+    split_source: str = "manifest"
+    #: ``{"val": repo_id, "test": repo_id}`` for ``split_source: repo``.
+    eval_repos: dict[str, str] = field(default_factory=dict)
+    #: Corruption ground truth for datasets whose corruptions were made outside
+    #: svdt (the v1 Hub datasets). Same format as ``svdt corrupt``'s
+    #: ``corruption_manifest.json``; ``None`` -> ``<manifest_dir>/corruption_manifest.json``.
+    #: Evaluation-only: no scorer or weighter reads it.
+    corruption_manifest: str | None = None
+
     def validate(self) -> None:
+        if self.split_source not in {"manifest", "repo"}:
+            raise ValueError(
+                f"dataset.split_source must be manifest|repo, got {self.split_source!r}"
+            )
+        unknown_splits = sorted(set(self.eval_repos) - {"val", "test"})
+        if unknown_splits:
+            raise ValueError(f"dataset.eval_repos accepts val/test only, got {unknown_splits}")
         known = {
             "absolute_position_target",
             "delta_position",
@@ -427,6 +450,7 @@ class WeightingConfig:
             "perception_reliability",
             "combined_three_way",
             "factorized",
+            "selective",
         }
         if self.method not in known:
             raise ValueError(
@@ -456,6 +480,10 @@ class WeightingConfig:
                 raise ValueError(
                     "factorized weights every chunk step itself; chunk_alignment must stay 'anchor'"
                 )
+        if self.method == "selective" and self.chunk_alignment != "anchor":
+            raise ValueError(
+                "selective weights every chunk step itself; chunk_alignment must stay 'anchor'"
+            )
         if not 0.0 <= self.w_min <= self.w_max <= 1.0:
             raise ValueError(
                 f"require 0 <= w_min <= w_max <= 1, got {self.w_min}, {self.w_max}"
@@ -477,6 +505,76 @@ class WeightingConfig:
         if self.method == "reliability_only":
             return 0.0
         return self.alpha
+
+
+# --------------------------------------------------------------------------- #
+# selective input (contribution 3: camera-level selection)
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class SelectiveInputConfig:
+    """Camera-level selective input: decide per camera, not per sample.
+
+    Each camera ``c`` of transition ``t`` gets a trust score
+
+        u_c(t) = (beta_iq * q_image_quality_c(t) + beta_p * q_perc_c(t)) / (beta_iq + beta_p)
+
+    from the score sidecar (per-camera columns that ``svdt score`` already
+    writes). ``gating`` then decides what the policy *sees*:
+
+    * ``off``: every camera is fed as recorded (the existing behaviour).
+    * ``trust``: camera ``c`` is masked in transition ``t`` when
+      ``u_c(t) < threshold``. The action supervision is kept, so an occluded
+      overhead view no longer costs the clean wrist views and the correct
+      action label.
+    * ``random``: the control. Cameras are masked at random with the *same*
+      per-camera rate that ``trust`` gating produces on this sidecar (or
+      ``random_drop_rate``). Separates "which views were dropped" from plain
+      camera-dropout augmentation.
+
+    ``weighting.method: selective`` pairs ``trust`` gating with the matching
+    loss weights (see :mod:`svdt.weighting.selective`).
+    """
+
+    gating: str = "off"  # off | trust | random
+    #: Cameras eligible for masking. Empty -> every camera in dataset.cameras.
+    cameras: list[str] = field(default_factory=list)
+    beta_image_quality: float = 0.5
+    beta_perception: float = 0.5
+    #: Roles whose per-camera detector score forms q_perc_c (best role wins).
+    perception_roles: list[str] = field(default_factory=lambda: ["object", "gripper"])
+    #: q_perc_c = clip(score / P<pct>(score of that camera over the sidecar), 0, 1).
+    perception_reference_percentile: float = 90.0
+    threshold: float = 0.5
+    #: Never mask every camera of a transition: the best one is always kept.
+    keep_at_least_one: bool = True
+    #: ``random`` gating only. ``None`` -> match the trust gate's per-camera rate.
+    random_drop_rate: float | None = None
+    #: What a masked camera shows the policy: ``zero`` (black) or ``gray`` (0.5).
+    fill: str = "zero"
+    seed: int = 0
+
+    def __post_init__(self) -> None:
+        # YAML 1.1 reads a bare ``off`` as boolean False (``-o selective_input.gating=off`` too).
+        if self.gating is False or self.gating is None:
+            self.gating = "off"
+
+    def validate(self) -> None:
+        if self.gating not in {"off", "trust", "random"}:
+            raise ValueError(f"selective_input.gating must be off|trust|random, got {self.gating!r}")
+        if self.beta_image_quality < 0 or self.beta_perception < 0:
+            raise ValueError("selective_input betas must be non-negative")
+        if self.beta_image_quality + self.beta_perception <= 0:
+            raise ValueError("selective_input needs a positive beta_image_quality or beta_perception")
+        if not 0.0 <= self.threshold <= 1.0:
+            raise ValueError(f"selective_input.threshold must lie in [0,1], got {self.threshold}")
+        if self.random_drop_rate is not None and not 0.0 <= self.random_drop_rate < 1.0:
+            raise ValueError("selective_input.random_drop_rate must lie in [0, 1)")
+        if self.fill not in {"zero", "gray"}:
+            raise ValueError(f"selective_input.fill must be zero|gray, got {self.fill!r}")
+        if not 0.0 < self.perception_reference_percentile <= 100.0:
+            raise ValueError("selective_input.perception_reference_percentile must lie in (0, 100]")
 
 
 # --------------------------------------------------------------------------- #
@@ -589,6 +687,13 @@ class EvalConfig:
     rollout_enabled: bool = False
     rollout_env_id: str | None = None
     rollout_episodes: int = 20
+    #: LeRobot env type for ``svdt rollout`` (``aloha``, ``libero``, ...).
+    rollout_env_type: str | None = None
+    #: Extra fields of that LeRobot EnvConfig, e.g. ``{task: AlohaInsertion-v0}``.
+    rollout_env_kwargs: dict[str, Any] = field(default_factory=dict)
+    #: First env seed; episode i uses ``rollout_start_seed + i``. Keep it fixed
+    #: across every condition so all policies face the same initial states.
+    rollout_start_seed: int = 100_000
     output_dir: str = "outputs/eval"
 
 
@@ -611,6 +716,7 @@ class Config:
     confidence: ConfidenceConfig = field(default_factory=ConfidenceConfig)
     vlm: VLMConfig = field(default_factory=VLMConfig)
     weighting: WeightingConfig = field(default_factory=WeightingConfig)
+    selective_input: SelectiveInputConfig = field(default_factory=SelectiveInputConfig)
     split: SplitConfig = field(default_factory=SplitConfig)
     corruptions: list[CorruptionSpec] = field(default_factory=list)
     policy: PolicyConfig = field(default_factory=PolicyConfig)
@@ -626,6 +732,13 @@ class Config:
         self.reliability.validate()
         self.confidence.validate()
         self.weighting.validate()
+        self.selective_input.validate()
+        if self.weighting.method == "selective" and self.selective_input.gating != "trust":
+            raise ValueError(
+                "weighting.method=selective is the trust-gated method; set "
+                "selective_input.gating: trust (use gating: random with another "
+                "weighting method for the control)"
+            )
         self.split.validate()
         self.train.validate()
         names = [c.name for c in self.corruptions]

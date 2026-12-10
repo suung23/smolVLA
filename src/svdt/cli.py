@@ -9,6 +9,9 @@
     svdt weights                  derive w_t and report the weight distribution
     svdt train                    ACT / SmolVLA training (or the reference trainer)
     svdt eval                     offline metrics, score AUROC, rollout support
+    svdt team-manifest            corruption ground truth for the team's v1 Hub repos
+    svdt export-variants          write a corruption mixture as a LeRobot dataset
+    svdt rollout                  closed-loop success rate of a checkpoint (gym-aloha)
     svdt viz                      mask overlays and score timelines
     svdt check-leakage            prove no episode leaks across splits
 
@@ -108,6 +111,13 @@ def _make_source(
             "episode_length": synthetic_length,
         },
     )
+
+
+def _corruption_manifest_path(cfg: Config) -> Path:
+    """Evaluation ground truth: dataset.corruption_manifest, else svdt corrupt's."""
+    if cfg.dataset.corruption_manifest:
+        return Path(cfg.dataset.corruption_manifest)
+    return Path(cfg.paths.manifest_dir) / "corruption_manifest.json"
 
 
 # --------------------------------------------------------------------------- #
@@ -621,7 +631,25 @@ def cmd_confidence_score(args: argparse.Namespace) -> int:
     cfg = _load(args)
     conf = cfg.confidence
     base = load_sidecar(cfg.paths.sidecar_root, args.sidecar_id or cfg.dataset.name)
-    split = load_split(cfg.paths.manifest_dir, cfg.dataset.name)
+    if cfg.dataset.split_source == "repo":
+        # v1 Hub repos: the repo is the training split. The reference scale
+        # comes from its *uncorrupted* episodes only (source_episode_map.json),
+        # so a corrupted copy never sets the scale.
+        split = None
+        map_path = Path(cfg.dataset.root or "") / "source_episode_map.json"
+        if not map_path.exists():
+            raise FileNotFoundError(
+                f"{map_path} not found: split_source=repo needs the repo's episode map "
+                "to pick clean reference episodes"
+            )
+        episode_map = json.loads(map_path.read_text(encoding="utf-8"))
+        repo_reference = sorted(
+            int(k) for k, v in episode_map.items()
+            if v.get("visual") is None and v.get("action") is None
+        )
+        repo_split_map = {int(k): "train" for k in episode_map}
+    else:
+        split = load_split(cfg.paths.manifest_dir, cfg.dataset.name)
     stride = int(base.meta.get("stride", 1) or 1)
     prediction_path = Path(args.predictions) if args.predictions else _dataset_path(
         conf.predictions_path, cfg.dataset.name
@@ -647,7 +675,10 @@ def cmd_confidence_score(args: argparse.Namespace) -> int:
 
     # The reference scale comes from train + validation episodes of the clean
     # recording only; test episodes never shape the transform.
-    reference_episodes = sorted(set(split.episodes("train")) | set(split.episodes("val")))
+    if split is None:
+        reference_episodes = repo_reference
+    else:
+        reference_episodes = sorted(set(split.episodes("train")) | set(split.episodes("val")))
     if not reference_episodes:
         raise ValueError("label-free normalisation needs train/validation episodes")
     normalizers = fit_normalizers(
@@ -657,7 +688,10 @@ def cmd_confidence_score(args: argparse.Namespace) -> int:
         percentile=conf.reference_percentile,
         min_reference_samples=conf.min_reference_samples,
     )
-    split_map = {int(ep): name for ep, name in split.assignment.items()}
+    split_map = (
+        repo_split_map if split is None
+        else {int(ep): name for ep, name in split.assignment.items()}
+    )
     observations = apply_normalizers(
         observations, normalizers, episode_splits=split_map, miss_policy=conf.miss_policy
     )
@@ -745,12 +779,17 @@ def cmd_train(args: argparse.Namespace) -> int:
         cfg.weighting.method = args.method
         cfg.weighting.validate()
 
-    try:
-        split = load_split(cfg.paths.manifest_dir, cfg.dataset.name)
-        train_eps = training_episodes(split)
-        val_eps = tuning_episodes(split)
-    except FileNotFoundError:
-        train_eps, val_eps = _episodes_arg(args.episodes) or [0], []
+    if cfg.dataset.split_source == "repo":
+        # The repo is the training split; [] = every episode (validation and
+        # test are separate repos, cfg.dataset.eval_repos).
+        train_eps, val_eps = _episodes_arg(args.episodes) or [], []
+    else:
+        try:
+            split = load_split(cfg.paths.manifest_dir, cfg.dataset.name)
+            train_eps = training_episodes(split)
+            val_eps = tuning_episodes(split)
+        except FileNotFoundError:
+            train_eps, val_eps = _episodes_arg(args.episodes) or [0], []
 
     backend = args.train_backend or cfg.train.backend
     if backend == "reference":
@@ -818,7 +857,7 @@ def cmd_eval(args: argparse.Namespace) -> int:
 
     labels: dict[str, bool] = {}
     per_condition: dict[str, list[str]] = {}
-    manifest = read_json(Path(cfg.paths.manifest_dir) / "corruption_manifest.json")
+    manifest = read_json(_corruption_manifest_path(cfg))
     if isinstance(manifest, dict):
         for variant in manifest.get("variants", []):
             keys = variant.get("affected_transitions", [])
@@ -888,6 +927,95 @@ def cmd_eval(args: argparse.Namespace) -> int:
         k: v["rollout_success_rate_status"] for k, v in payload["rollout_support"].items()
     }
     _emit(brief)
+    return 0
+
+
+def cmd_team_manifest(args: argparse.Namespace) -> int:
+    """Rebuild frame-level corruption labels for a v1 Hub repo."""
+    from .data.team_hub import build_team_manifest
+
+    cfg = _load(args)
+    if not cfg.dataset.root:
+        raise ValueError("dataset.root must point at the downloaded v1 repo")
+    clean = args.clean_root or str(Path(cfg.dataset.root).parent / "aloha-cabinet-v1-train_clean")
+    manifest = build_team_manifest(
+        cfg.dataset.root,
+        dataset_id=cfg.dataset.name,
+        clean_root=clean if Path(clean).exists() else None,
+    )
+    out = Path(args.out or cfg.dataset.corruption_manifest or _corruption_manifest_path(cfg))
+    write_json(out, manifest)
+    _emit(
+        {
+            "manifest": str(out),
+            "dataset_id": cfg.dataset.name,
+            "warnings": manifest["warnings"],
+            "variants": {
+                v["spec_name"]: {
+                    "episodes": len(v["episode_parents"]),
+                    "affected_transitions": len(v["affected_transitions"]),
+                }
+                for v in manifest["variants"]
+            },
+        }
+    )
+    return 0
+
+
+def cmd_export_variants(args: argparse.Namespace) -> int:
+    """Write a v1-style corruption mixture of a local dataset to disk."""
+    from .data.backends import LocalV3FrameSource
+    from .data.export import export_mixture, parse_groups
+
+    cfg = _load(args)
+    if not cfg.dataset.root:
+        raise ValueError("dataset.root must point at the local clean LeRobot v3 dataset")
+    groups = parse_groups(args.groups, cfg.corruptions)
+    source = LocalV3FrameSource(cfg.dataset, cfg.dataset.root)
+    try:
+        result = export_mixture(
+            source,
+            source_root=cfg.dataset.root,
+            groups=groups,
+            out_root=args.out,
+            repo_id=args.repo_id,
+            camera_keys=[c.key for c in cfg.dataset.cameras],
+            action_key=cfg.dataset.action_key,
+            state_key=cfg.dataset.state_key,
+            task=cfg.dataset.task_prompt,
+            seed=args.seed,
+            pool=_episodes_arg(args.episodes),
+            overwrite=args.overwrite,
+        )
+    finally:
+        source.close()
+    _emit(result)
+    return 0
+
+
+def cmd_rollout(args: argparse.Namespace) -> int:
+    """Closed-loop success rate of a trained checkpoint."""
+    from .eval.rollout import run_checkpoint_rollout
+
+    cfg = _load(args)
+    result = run_checkpoint_rollout(
+        args.checkpoint,
+        repo_id=args.benchmark or cfg.dataset.repo_id,
+        env_type=cfg.eval.rollout_env_type,
+        env_kwargs=cfg.eval.rollout_env_kwargs,
+        episodes=args.episodes or cfg.eval.rollout_episodes,
+        start_seed=cfg.eval.rollout_start_seed if args.start_seed is None else args.start_seed,
+        n_envs=args.n_envs,
+        device=cfg.policy.device,
+        videos_dir=args.videos_dir,
+        max_episodes_rendered=args.render,
+    )
+    result["condition"] = cfg.dataset.name
+    result["weighting_method"] = cfg.weighting.method
+    result["selective_input_gating"] = cfg.selective_input.gating
+    out = Path(args.out or Path(cfg.eval.output_dir) / f"rollout__{Path(args.checkpoint).parent.name}.json")
+    write_json(out, result)
+    _emit({k: v for k, v in result.items() if k != "per_episode_success"} | {"report": str(out)})
     return 0
 
 
@@ -1139,6 +1267,34 @@ def build_parser() -> argparse.ArgumentParser:
     _add_config_args(p)
     p.add_argument("--sidecar-id")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("team-manifest", help="corruption ground truth for a v1 Hub repo")
+    _add_config_args(p)
+    p.add_argument("--clean-root", help="local train_clean repo (default: sibling of dataset.root)")
+    p.add_argument("--out", help="manifest path (default: dataset.corruption_manifest)")
+    p.set_defaults(func=cmd_team_manifest)
+
+    p = sub.add_parser("export-variants", help="write a corruption mixture as a LeRobot dataset")
+    _add_config_args(p)
+    p.add_argument("--groups", required=True, help="spec=episodes,... e.g. v1sim_haze=9,v1sim_object=9")
+    p.add_argument("--out", required=True, help="output dataset root")
+    p.add_argument("--repo-id", required=True, help="repo id recorded in the new dataset, e.g. local/insertion_visual")
+    p.add_argument("--episodes", help="source episode pool, e.g. 0-44 (default: all)")
+    p.add_argument("--seed", type=int, default=20261203)
+    p.add_argument("--overwrite", action="store_true")
+    p.set_defaults(func=cmd_export_variants)
+
+    p = sub.add_parser("rollout", help="closed-loop success rate of a checkpoint")
+    _add_config_args(p)
+    p.add_argument("checkpoint", help="checkpoint dir written by svdt train (e.g. .../final)")
+    p.add_argument("--benchmark", help="registered benchmark dataset (default: dataset.repo_id)")
+    p.add_argument("--episodes", type=int, default=None)
+    p.add_argument("--start-seed", type=int, default=None)
+    p.add_argument("--n-envs", type=int, default=1)
+    p.add_argument("--videos-dir")
+    p.add_argument("--render", type=int, default=0, help="episodes to save as video")
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_rollout)
 
     p = sub.add_parser("viz", help="mask overlays and score timelines")
     _add_config_args(p)

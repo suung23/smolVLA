@@ -1,0 +1,7 @@
+# v1 condition `train_clean`: 65 original episodes (clean baseline). No corruption manifest.
+defaults: [cabinet_v1.yaml]
+
+dataset:
+  repo_id: robotvision-vla/aloha-cabinet-v1-train_clean
+  name: cabinet_v1_train_clean
+  root: data/robotvision-vla/aloha-cabinet-v1-train_clean

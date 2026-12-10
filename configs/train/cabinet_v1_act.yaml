@@ -1,0 +1,19 @@
+# ACT on a team v1 condition (offline metrics; no simulator for the cabinet task).
+# Switch condition by swapping the first default, e.g. cabinet_v1_train_visual.yaml.
+defaults:
+  [../dataset/cabinet_v1_train_both.yaml, ../weighting/selective.yaml]
+policy:
+  type: act
+  pretrained_path: null
+  chunk_size: 50
+  n_action_steps: 50
+train:
+  steps: 30000
+  batch_size: 8
+  num_workers: 4
+  seed: 1000
+  output_dir: outputs/train/cabinet_v1_act
+  backend: lerobot
+eval:
+  seeds: [1000, 1001, 1002]
+  rollout_enabled: false

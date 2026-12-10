@@ -1,0 +1,12 @@
+# Control: random camera dropout at the SAME per-camera rate the trust gate
+# produces on this sidecar (random_drop_rate: null). If selective beats this,
+# the gain is from *which* views were removed, not from dropout augmentation.
+weighting:
+  method: uniform
+selective_input:
+  gating: random
+  threshold: 0.5            # only used to measure the matched rate
+  beta_image_quality: 0.5
+  beta_perception: 0.5
+  random_drop_rate: null
+  seed: 0

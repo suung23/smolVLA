@@ -1,0 +1,10 @@
+# v1 condition `train_visual`: 41 original + 12 sustained steam + 12 detergent-bottle occlusion (cam_high only).
+defaults: [cabinet_v1.yaml]
+
+dataset:
+  repo_id: robotvision-vla/aloha-cabinet-v1-train_visual
+  name: cabinet_v1_train_visual
+  root: data/robotvision-vla/aloha-cabinet-v1-train_visual
+  # Frame-level ground truth, rebuilt by `svdt team-manifest` from the repo's
+  # source_episode_map.json + build_settings.json (+ comparison with train_clean).
+  corruption_manifest: outputs/corruption_manifest__cabinet_v1_train_visual.json

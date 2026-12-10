@@ -1,0 +1,10 @@
+# v1 condition `train_both`: 41 original + 24 visual x action combinations (2 x 3, 4 episodes each).
+defaults: [cabinet_v1.yaml]
+
+dataset:
+  repo_id: robotvision-vla/aloha-cabinet-v1-train_both
+  name: cabinet_v1_train_both
+  root: data/robotvision-vla/aloha-cabinet-v1-train_both
+  # Frame-level ground truth, rebuilt by `svdt team-manifest` from the repo's
+  # source_episode_map.json + build_settings.json (+ comparison with train_clean).
+  corruption_manifest: outputs/corruption_manifest__cabinet_v1_train_both.json

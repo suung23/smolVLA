@@ -1,0 +1,27 @@
+# Team v1 Hub datasets: robotvision-vla/aloha-cabinet-v1-* (LeRobot v3.0, tag v3.0).
+# Built from lerobot/aloha_mobile_cabinet @ 7a752b39 by a teammate; see
+# docs/aloha-cabinet.md and each repo's build_settings.json / source_episode_map.json.
+#
+# This file holds what all four training conditions share. Pick a condition with
+# one of cabinet_v1_{train_clean,train_visual,train_action,train_both}.yaml.
+#
+# Splits: each train repo IS the training split (65 episodes, 97,175 frames,
+# first 5 frames of every episode trimmed); validation and test are separate
+# clean repos (10 episodes each). Hence split_source: repo.
+#
+# Download (private repos; needs a token with read access to robotvision-vla):
+#   python -c "from huggingface_hub import snapshot_download as s; \
+#     [s(f'robotvision-vla/aloha-cabinet-v1-{c}', repo_type='dataset', revision='v3.0', \
+#        local_dir=f'data/robotvision-vla/aloha-cabinet-v1-{c}') \
+#      for c in ['train_clean','train_visual','train_action','train_both','validation','test']]"
+
+defaults: [cabinet.yaml]
+
+dataset:
+  revision: v3.0
+  split_source: repo
+  eval_repos:
+    val: robotvision-vla/aloha-cabinet-v1-validation
+    test: robotvision-vla/aloha-cabinet-v1-test
+  # Visual corruptions (steam, detergent-bottle occluder) touch cam_high only;
+  # both wrist cameras are original. This is what camera-level selection uses.

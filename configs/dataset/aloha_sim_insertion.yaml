@@ -1,0 +1,46 @@
+# Closed-loop benchmark: lerobot/aloha_sim_insertion_human (v3.0, 50 human demos,
+# 500 frames each, 50 fps). Recorded in gym_aloha/AlohaInsertion-v0, so policies trained on
+# it (or on its corrupted mixtures, svdt export-variants) can be rolled out with
+# `svdt rollout`. Same 14-D absolute joint targets as the cabinet data; one
+# overhead camera (observation.images.top).
+#
+#   python -c "from huggingface_hub import snapshot_download as s; #     s('lerobot/aloha_sim_insertion_human', repo_type='dataset', revision='v3.0', #       local_dir='data/lerobot__aloha_sim_insertion_human')"
+
+defaults: [../base.yaml]
+
+dataset:
+  repo_id: lerobot/aloha_sim_insertion_human
+  name: sim_insertion
+  revision: v3.0
+  root: data/lerobot__aloha_sim_insertion_human
+  fps: 50.0
+  cameras:
+    - key: observation.images.top
+      role: scene
+      weight: 1.0
+  state_key: observation.state
+  action_key: action
+  action_semantics: absolute_position_target
+  gripper_action_indices: [6, 13]
+  task_prompt: "Insert the peg into the socket."
+  license: mit
+
+reliability:
+  control_delay_frames: 2
+  sync_max_offset_frames: 10
+  sync_window_frames: 100
+  outlier_min_group_size: 100
+
+split:
+  # Rollouts are the test set. Train/val episodes are split from the 50 demos;
+  # test episodes from this split stay unused for training.
+  train: 0.9
+  val: 0.1
+  test: 0.0
+
+eval:
+  rollout_enabled: true
+  rollout_env_type: aloha
+  rollout_env_kwargs: {task: AlohaInsertion-v0, episode_length: 400}
+  rollout_episodes: 50
+  rollout_start_seed: 100000

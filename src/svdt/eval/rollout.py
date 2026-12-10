@@ -12,7 +12,19 @@ State of the registry, checked against the upstream packages:
     cabinet, store the pot, close it), and the dataset is a real-robot Mobile
     ALOHA recording with no released simulator. So rollout success rate for this
     dataset is ``not_available`` -- offline action metrics come first, and no
-    real-robot evaluation is part of any default path.
+    real-robot evaluation is part of any default path. The same holds for the
+    team's ``robotvision-vla/aloha-cabinet-v1-*`` repos derived from it.
+
+``lerobot/aloha_sim_insertion_human`` / ``lerobot/aloha_sim_transfer_cube_human``
+(and the ``_scripted`` twins)
+    Recorded *in* ``gym_aloha/AlohaInsertion-v0`` / ``AlohaTransferCube-v0``:
+    same 14-D joint-position action as the cabinet data, 50 fps, one ``top``
+    camera. These are the closed-loop benchmark (``svdt rollout``). Variants
+    built from them with ``svdt export-variants`` inherit the environment.
+
+``svdt rollout`` drives a trained checkpoint through LeRobot's own evaluator
+(``lerobot.scripts.lerobot_eval.eval_policy_all``), so the observation
+handling, action chunking and success criterion are exactly LeRobot's.
 """
 
 from __future__ import annotations
@@ -23,7 +35,36 @@ from typing import Any, Mapping
 import numpy as np
 
 #: Datasets with a verified simulator, and the env id to use.
-VERIFIED_ENVIRONMENTS: dict[str, dict[str, Any]] = {}
+VERIFIED_ENVIRONMENTS: dict[str, dict[str, Any]] = {
+    "lerobot/aloha_sim_insertion_human": {
+        "env_id": "gym_aloha/AlohaInsertion-v0",
+        "package": "gym_aloha",
+        "obs_type": "pixels_agent_pos",
+        "lerobot_env_type": "aloha",
+        "lerobot_env_kwargs": {"task": "AlohaInsertion-v0", "episode_length": 400},
+    },
+    "lerobot/aloha_sim_insertion_scripted": {
+        "env_id": "gym_aloha/AlohaInsertion-v0",
+        "package": "gym_aloha",
+        "obs_type": "pixels_agent_pos",
+        "lerobot_env_type": "aloha",
+        "lerobot_env_kwargs": {"task": "AlohaInsertion-v0", "episode_length": 400},
+    },
+    "lerobot/aloha_sim_transfer_cube_human": {
+        "env_id": "gym_aloha/AlohaTransferCube-v0",
+        "package": "gym_aloha",
+        "obs_type": "pixels_agent_pos",
+        "lerobot_env_type": "aloha",
+        "lerobot_env_kwargs": {"task": "AlohaTransferCube-v0", "episode_length": 400},
+    },
+    "lerobot/aloha_sim_transfer_cube_scripted": {
+        "env_id": "gym_aloha/AlohaTransferCube-v0",
+        "package": "gym_aloha",
+        "obs_type": "pixels_agent_pos",
+        "lerobot_env_type": "aloha",
+        "lerobot_env_kwargs": {"task": "AlohaTransferCube-v0", "episode_length": 400},
+    },
+}
 
 #: Datasets explicitly known to have no validated simulator, with the reason.
 KNOWN_UNAVAILABLE: dict[str, str] = {
@@ -33,6 +74,11 @@ KNOWN_UNAVAILABLE: dict[str, str] = {
         "real-robot Mobile ALOHA recording with no released simulator"
     ),
 }
+for _cond in ("train_clean", "train_visual", "train_action", "train_both", "validation", "test"):
+    KNOWN_UNAVAILABLE[f"robotvision-vla/aloha-cabinet-v1-{_cond}"] = (
+        "derived from lerobot/aloha_mobile_cabinet (real robot, no simulator); "
+        "use offline action metrics, and the aloha_sim_* benchmark for rollouts"
+    )
 
 
 @dataclass
@@ -90,6 +136,8 @@ def check_rollout_support(
         )
 
     package = (entry or {}).get("package", resolved_env.split("/")[0])
+    if "/" in str(package):
+        package = str(package).split("/")[0]
     try:
         import gymnasium  # noqa: F401
     except Exception as exc:
@@ -202,4 +250,127 @@ def summarize_support(datasets: Mapping[str, str | None]) -> dict[str, Any]:
     return {
         repo_id: check_rollout_support(repo_id, env_id=env_id).to_dict()
         for repo_id, env_id in datasets.items()
+    }
+
+
+# --------------------------------------------------------------------------- #
+# closed-loop evaluation of a trained checkpoint (svdt rollout)
+# --------------------------------------------------------------------------- #
+
+
+def wilson_interval(successes: int, n: int, z: float = 1.96) -> tuple[float, float] | None:
+    """95 % Wilson score interval for a success rate (sound at 0 % and 100 %)."""
+    if n <= 0:
+        return None
+    p = successes / n
+    denom = 1.0 + z * z / n
+    centre = (p + z * z / (2 * n)) / denom
+    half = z * float(np.sqrt(p * (1 - p) / n + z * z / (4 * n * n))) / denom
+    return round(max(0.0, centre - half), 6), round(min(1.0, centre + half), 6)
+
+
+def resolve_rollout_env(
+    repo_id: str, env_type: str | None, env_kwargs: Mapping[str, Any] | None
+) -> tuple[str, dict[str, Any]]:
+    """LeRobot env type + kwargs: explicit config first, then the registry."""
+    entry = VERIFIED_ENVIRONMENTS.get(repo_id, {})
+    resolved_type = env_type or entry.get("lerobot_env_type")
+    if resolved_type is None:
+        support = check_rollout_support(repo_id)
+        raise RuntimeError(
+            f"no rollout environment for {repo_id!r}: {support.reason or 'not registered'}. "
+            "Set eval.rollout_env_type (and eval.rollout_env_kwargs) only for an "
+            "environment that matches this dataset's task and action space."
+        )
+    kwargs = dict(entry.get("lerobot_env_kwargs", {})) if env_type is None else {}
+    kwargs.update(dict(env_kwargs or {}))
+    return resolved_type, kwargs
+
+
+def run_checkpoint_rollout(
+    checkpoint: str,
+    *,
+    repo_id: str,
+    env_type: str | None = None,
+    env_kwargs: Mapping[str, Any] | None = None,
+    episodes: int = 50,
+    start_seed: int = 100_000,
+    n_envs: int = 1,
+    device: str = "auto",
+    videos_dir: str | None = None,
+    max_episodes_rendered: int = 0,
+) -> dict[str, Any]:
+    """Closed-loop success rate of a checkpoint saved by ``svdt train``.
+
+    Everything that defines the measurement is LeRobot's: the env config
+    (``make_env_config``), env processors, the policy's own saved pre/post
+    processors, ``select_action`` chunk execution, and ``eval_policy_all``'s
+    success criterion (``info["is_success"]``; for gym-aloha, reward == 4).
+    Seeds ``start_seed .. start_seed + episodes - 1`` give every condition
+    the same initial states, so conditions are compared on paired episodes.
+    """
+    import torch
+    from lerobot.envs import make_env, make_env_config, make_env_pre_post_processors
+    from lerobot.policies import get_policy_class, make_pre_post_processors
+    from lerobot.configs.policies import PreTrainedConfig
+    from lerobot.scripts.lerobot_eval import eval_policy_all
+
+    from ..env_info import resolve_device
+
+    resolved_type, kwargs = resolve_rollout_env(repo_id, env_type, env_kwargs)
+    env_cfg = make_env_config(resolved_type, **kwargs)
+
+    dev = resolve_device(device)
+    policy_cfg = PreTrainedConfig.from_pretrained(checkpoint)
+    policy_cfg.pretrained_path = checkpoint
+    policy_cfg.device = dev
+    policy = get_policy_class(policy_cfg.type).from_pretrained(checkpoint, config=policy_cfg)
+    policy.to(dev)
+    policy.eval()
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy_cfg=policy_cfg,
+        pretrained_path=checkpoint,
+        preprocessor_overrides={"device_processor": {"device": str(dev)}},
+    )
+    env_pre, env_post = make_env_pre_post_processors(env_cfg=env_cfg, policy_cfg=policy_cfg)
+    envs = make_env(env_cfg, n_envs=n_envs)
+    try:
+        with torch.no_grad():
+            info = eval_policy_all(
+                envs=envs,
+                policy=policy,
+                env_preprocessor=env_pre,
+                env_postprocessor=env_post,
+                preprocessor=preprocessor,
+                postprocessor=postprocessor,
+                n_episodes=episodes,
+                max_episodes_rendered=max_episodes_rendered,
+                videos_dir=None if videos_dir is None else __import__("pathlib").Path(videos_dir),
+                start_seed=start_seed,
+            )
+    finally:
+        for group in envs.values():
+            for vec in group.values():
+                vec.close()
+
+    successes: list[bool] = []
+    for task in info.get("per_task", []):
+        successes.extend(bool(x) for x in (task.get("metrics", {}).get("successes") or []))
+    n = len(successes)
+    k = int(sum(successes))
+    overall = {k_: v for k_, v in info.get("overall", {}).items() if "video" not in k_}
+    return {
+        "kind": "rollout",
+        "checkpoint": str(checkpoint),
+        "dataset": repo_id,
+        "env_type": resolved_type,
+        "env_kwargs": kwargs,
+        "episodes": n,
+        "start_seed": start_seed,
+        "successes": k,
+        "rollout_success_rate": round(k / n, 6) if n else None,
+        "rollout_success_rate_status": "available",
+        "success_rate_ci95_wilson": wilson_interval(k, n),
+        "per_episode_success": [int(x) for x in successes],
+        "lerobot_overall": overall,
     }
