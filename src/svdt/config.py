@@ -437,6 +437,17 @@ class WeightingConfig:
     #: Rescale batch weights to mean 1 before the weighted mean. Pure
     #: book-keeping: the normalised loss is invariant to it.
     normalize_batch_weights: bool = False
+    #: Control: after the method's weights are computed, permute them across
+    #: transitions with this seed. The weight *distribution* (and so the
+    #: effective sample size) is unchanged; only which transition gets which
+    #: weight is random. ``None`` = no shuffling.
+    shuffle_seed: int | None = None
+    #: ``small_loss`` only: fraction of each batch (the highest-loss samples)
+    #: that is down-weighted to ``w_min``.
+    small_loss_fraction: float = 0.2
+    #: ``small_loss`` only: steps of plain uniform training before the
+    #: down-weighting starts (early losses say little about label quality).
+    small_loss_warmup_steps: int = 1000
 
     def validate(self) -> None:
         known = {
@@ -451,6 +462,9 @@ class WeightingConfig:
             "combined_three_way",
             "factorized",
             "selective",
+            # Baselines / bounds (see EXPERIMENTS.md):
+            "oracle",      # weights from the corruption manifest (upper bound)
+            "small_loss",  # per-batch loss-based down-weighting (no scores)
         }
         if self.method not in known:
             raise ValueError(
@@ -480,9 +494,20 @@ class WeightingConfig:
                 raise ValueError(
                     "factorized weights every chunk step itself; chunk_alignment must stay 'anchor'"
                 )
-        if self.method == "selective" and self.chunk_alignment != "anchor":
+        if self.method in {"selective", "oracle"} and self.chunk_alignment != "anchor":
             raise ValueError(
-                "selective weights every chunk step itself; chunk_alignment must stay 'anchor'"
+                f"{self.method} weights every chunk step itself; chunk_alignment must stay 'anchor'"
+            )
+        if not 0.0 <= self.small_loss_fraction < 1.0:
+            raise ValueError(
+                f"small_loss_fraction must lie in [0, 1), got {self.small_loss_fraction}"
+            )
+        if self.small_loss_warmup_steps < 0:
+            raise ValueError("small_loss_warmup_steps must be non-negative")
+        if self.method in {"uniform", "small_loss"} and self.shuffle_seed is not None:
+            raise ValueError(
+                f"shuffle_seed permutes precomputed transition weights; method "
+                f"{self.method!r} has none"
             )
         if not 0.0 <= self.w_min <= self.w_max <= 1.0:
             raise ValueError(

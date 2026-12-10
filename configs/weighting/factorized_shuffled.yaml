@@ -1,0 +1,9 @@
+# Control for factorized: the same weights, permuted across transitions
+# (weighting.shuffle_seed). Same weight distribution and effective sample size,
+# no information about which transition is bad. Any method can be shuffled the
+# same way:  -o weighting.shuffle_seed=0
+defaults: [factorized.yaml]
+weighting:
+  shuffle_seed: 0
+selective_input:
+  gating: "off"

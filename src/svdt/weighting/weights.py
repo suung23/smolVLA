@@ -128,6 +128,13 @@ def compute_weights(
             "c": cfg.beta_reliability,
         },
     }.get(cfg.method, {})
+    if cfg.method in {"oracle", "small_loss", "selective"}:
+        raise ValueError(
+            f"weighting method {cfg.method!r} is not a function of (v, c, q) alone: "
+            "oracle needs the corruption manifest (oracle_weights), selective the "
+            "per-camera sidecar columns (svdt.weighting.selective), and small_loss "
+            "is computed per batch inside the lerobot training loop"
+        )
     coefficients = {name: float(w) for name, w in coefficients.items() if w > 0}
     if cfg.method != "uniform" and not coefficients:
         raise ValueError(f"weighting method {cfg.method!r} has no positive input coefficients")
@@ -331,6 +338,146 @@ def _factorized_weights(
         meta=meta,
         w_action=act.w,
     )
+
+
+# --------------------------------------------------------------------------- #
+# baselines and bounds
+# --------------------------------------------------------------------------- #
+
+_VISUAL_OPS = frozenset({"occlusion", "blur", "exposure", "haze"})
+_ACTION_OPS = frozenset({"action_noise", "action_outlier", "temporal_shift"})
+
+
+def manifest_axis_labels(
+    manifest: Mapping[str, Any], keys: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """``(visual_corrupted, action_corrupted)`` per key, from a corruption manifest.
+
+    A variant's axis is its ``axis`` field (team v1 manifests) or, failing
+    that, the kinds of its ``ops``. A compound variant with both kinds marks
+    its affected transitions on both axes: the manifest stores one frame list
+    per variant, so the two cannot be told apart there.
+    """
+    lookup = {str(k): i for i, k in enumerate(keys)}
+    visual = np.zeros(len(keys), dtype=bool)
+    action = np.zeros(len(keys), dtype=bool)
+    per_spec: dict[str, Any] = {}
+    unmatched = 0
+    for variant in manifest.get("variants", []):
+        axis = variant.get("axis")
+        if axis is None:
+            kinds = {str(o.get("type")) for o in variant.get("ops", [])}
+            has_v, has_a = bool(kinds & _VISUAL_OPS), bool(kinds & _ACTION_OPS)
+            axis = "both" if has_v and has_a else "visual" if has_v else "action" if has_a else None
+        if axis not in {"visual", "action", "both"}:
+            raise ValueError(
+                f"manifest variant {variant.get('spec_name')!r} has no usable axis "
+                "(expected an 'axis' field or known 'ops')"
+            )
+        idx = [lookup[k] for k in variant.get("affected_transitions", []) if k in lookup]
+        unmatched += len(variant.get("affected_transitions", [])) - len(idx)
+        if axis in {"visual", "both"}:
+            visual[idx] = True
+        if axis in {"action", "both"}:
+            action[idx] = True
+        per_spec[str(variant.get("spec_name"))] = {"axis": axis, "n_matched": len(idx)}
+    return visual, action, {"per_spec": per_spec, "n_manifest_keys_not_in_dataset": unmatched}
+
+
+def oracle_weights(
+    cfg: WeightingConfig, *, keys: np.ndarray, manifest: Mapping[str, Any]
+) -> WeightResult:
+    """Upper bound: weights from the injected-corruption ground truth.
+
+    ``w_obs = w_min`` where the manifest says the observation was corrupted,
+    ``w_act = w_min`` where it says the action was, 1 elsewhere, combined per
+    chunk step like ``factorized``. No learned or measured score is involved,
+    so this is what a perfect scorer would give the same weighting rule. It is
+    an evaluation device and must never be reported as a deployable method.
+    """
+    cfg.validate()
+    keys = np.asarray(keys, dtype=object)
+    visual, action, info = manifest_axis_labels(manifest, keys)
+    n = len(keys)
+    if n and not (visual.any() or action.any()):
+        raise ValueError(
+            "the corruption manifest marks no transition of this dataset; check "
+            "that dataset.corruption_manifest belongs to this dataset (dataset_id in keys)"
+        )
+    w_obs = np.where(visual, cfg.w_min, 1.0).astype(np.float32)
+    w_act = np.where(action, cfg.w_min, 1.0).astype(np.float32)
+    return WeightResult(
+        keys=keys,
+        w=w_obs,
+        trust=np.where(visual, 0.0, 1.0).astype(np.float32),
+        missing=np.zeros(n, dtype=bool),
+        dropped=np.zeros(n, dtype=bool),
+        meta={
+            "method": "oracle",
+            "alpha": None,
+            "w_min": cfg.w_min,
+            "w_max": 1.0,
+            "missing_handling": cfg.missing_handling,
+            "chunk_alignment": cfg.chunk_alignment,
+            "uses_visibility": False,
+            "uses_reliability": False,
+            "uses_perception": False,
+            "uses_corruption_labels": True,
+            "formula": "w[i,k] = (w_min if visual-corrupted(t_i) else 1) * (w_min if action-corrupted(t_i+k) else 1)",
+            "n_visual_corrupted": int(visual.sum()),
+            "n_action_corrupted": int(action.sum()),
+            **info,
+        },
+        w_action=w_act,
+    )
+
+
+def shuffle_weight_result(result: WeightResult, seed: int) -> WeightResult:
+    """Control: the same weights, handed to random transitions.
+
+    ``w`` (and ``w_action``) are permuted with one permutation each, so every
+    marginal distribution, the weight sum and the effective sample size are
+    exactly those of the unshuffled method.
+    """
+    rng = np.random.default_rng(int(seed))
+    n = len(result.keys)
+    perm = rng.permutation(n)
+    w_action = None
+    if result.w_action is not None:
+        w_action = np.asarray(result.w_action)[rng.permutation(n)]
+    meta = dict(result.meta)
+    meta["shuffled"] = True
+    meta["shuffle_seed"] = int(seed)
+    meta["method"] = f"{meta.get('method')}+shuffled"
+    return WeightResult(
+        keys=result.keys,
+        w=np.asarray(result.w)[perm],
+        trust=np.asarray(result.trust)[perm],
+        missing=np.asarray(result.missing)[perm],
+        dropped=np.asarray(result.dropped)[perm],
+        meta=meta,
+        w_action=w_action,
+    )
+
+
+def small_loss_batch_weights(
+    losses: np.ndarray, *, fraction: float, w_min: float
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Loss-based baseline: down-weight the highest-loss samples of a batch.
+
+    The ``round(fraction * B)`` samples with the largest per-sample loss get
+    ``w_min``; the rest get 1. This is the "small-loss trick" from the noisy
+    label literature in its plainest form, and it uses no score at all --
+    which is the point of the comparison.
+    """
+    values = np.asarray(losses, dtype=np.float64).reshape(-1)
+    w = np.ones(values.size, dtype=np.float64)
+    k = int(round(float(fraction) * values.size))
+    k = min(max(k, 0), max(values.size - 1, 0))  # never down-weight the whole batch
+    if k > 0:
+        top = np.argsort(-values, kind="stable")[:k]
+        w[top] = float(w_min)
+    return w, {"n_down_weighted": int(k), "small_loss_fraction": float(fraction)}
 
 
 def hard_filter_mask(result: WeightResult) -> np.ndarray:

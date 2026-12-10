@@ -269,4 +269,12 @@ def summarize() -> str:
         "policy training (ACT / SmolVLA): "
         + ("available" if (t.get("importable") and lr.get("importable")) else "UNAVAILABLE (needs importable torch + lerobot)")
     )
+    from .eval.rollout import check_rollout_support
+
+    cabinet = check_rollout_support("lerobot/aloha_mobile_cabinet")
+    caps.append(f"Cabinet rollout: {cabinet.status} (real robot, no simulator; offline metrics only)")
+    caps.append(
+        "ALOHA sim rollout (gym-aloha): "
+        + ("available" if pkgs.get("gym-aloha") else "UNAVAILABLE (needs gym-aloha)")
+    )
     return "\n".join(lines + ["", "capabilities:"] + [f"  - {c}" for c in caps])

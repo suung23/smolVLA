@@ -1,0 +1,11 @@
+# Baseline from the noisy-label literature: no scores at all. In every batch the
+# small_loss_fraction highest-loss samples are down-weighted to w_min, after
+# small_loss_warmup_steps of plain uniform training.
+# Tune small_loss_fraction on validation episodes only ({0.1, 0.2, 0.3}).
+weighting:
+  method: small_loss
+  w_min: 0.15
+  small_loss_fraction: 0.2
+  small_loss_warmup_steps: 1000
+selective_input:
+  gating: "off"

@@ -136,7 +136,7 @@ def test_episode_selection_is_stable_across_processes():
 
 def test_variant_dataset_id_encodes_spec_and_seed():
     spec = CorruptionSpec(name="blur_s3", ops=[{"type": "blur"}], seed=4)
-    assert variant_dataset_id("sample", spec) == "dataset__blur_s3_seed4"
+    assert variant_dataset_id("sample", spec) == "sample__blur_s3_seed4"
 
 
 def test_robust_action_scale_is_positive_even_for_a_constant_action():

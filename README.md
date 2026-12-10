@@ -41,6 +41,9 @@ svdt:           데이터 ─▶ ① 평가 ─▶ ② 부분별 판단 ─▶ �
 | `hard_filter` | `trust ≥ τ`만 유지 | 버리기 vs 낮추기 비교 |
 | `factorized` | `w[i,k] = w_obs(t_i) · w_act(t_i+k)` | 관측과 행동 신뢰를 분리 (chunk 단계별) |
 | **`selective`** | `w[i,k] = clip(mean_{c∈kept} u_c(t_i)) · clip(c(t_i+k))` + **카메라 gating** | **C3 제안 방법** |
+| `oracle` | 오염 정답으로 만든 가중치: 오염된 관측은 `w_obs = w_min`, 오염된 행동은 `w_act = w_min` | **상한선** (방법이 아님) |
+| `small_loss` | 배치마다 loss가 큰 상위 `small_loss_fraction`을 `w_min`으로 | 점수를 쓰지 않는 baseline |
+| `+ shuffle_seed` | 어떤 방식이든 가중치를 transition 사이에서 무작위로 섞음 | 통제: 분포는 같고 "누가 받는가"만 무작위 |
 
 ---
 
@@ -137,34 +140,16 @@ v1과 다른 점은 다음과 같습니다(재현 불가능한 부분을 숨기�
 
 ## 4. 실험 설계
 
-### 4.1 평가 트랙
+실험 목록, 순서, 판정 기준, 결과 표는 **[EXPERIMENTS.md](EXPERIMENTS.md)**에 따로 정리했습니다. 요약하면 다음과 같습니다.
 
-| 트랙 | 데이터 | 지표 | 용도 |
-|---|---|---|---|
-| **Scorer 타당성** | v1 네 조건 + 복원한 정답 | 오염 종류별 AUROC/AUPRC, 깨끗한 쌍 대비 점수 이동 | E1, E4 |
-| **Offline policy** | v1 `test` (원본 10편) | action MAE, chunk error | E2, E5, E6 |
-| **Closed-loop** | gym-aloha, 같은 seed 50 episode | 성공률 + Wilson 95% CI, 에피소드 단위 paired 비교 | E2, E3 |
-
-### 4.2 실험 목록
-
-| ID | 질문 | 조건 |
+| 실험 | 질문 | 트랙 |
 |---|---|---|
-| **E1** | 점수가 맞는 오염에만 반응하는가 | `v`, `c`, `q_perc`, `u_c` × 오염 5종. 영상 오염에는 v/q가, 행동 오염에는 c가 떨어져야 함 |
-| **E2** | 가중 학습이 policy를 좋게 하는가 | {clean, visual, action, both} × {uniform, 개별 신호, combined, combined_three_way, hard_filter, factorized, selective} |
-| **E3** | 오염 비율이 늘수록 이득이 커지는가 | sim에서 오염 비율 0/10/25/50/75% (`export-variants --groups`로 비율 조절) |
-| **E4** | confidence가 품질과 다른 정보를 주는가 | 세제병 가림(화질 정상, 대상 가려짐)에서 `v` vs `q_perc`의 AUROC 비교. `combined` vs `combined_three_way` |
-| **E5** | 카메라 단위 선택이 샘플 단위 가중보다 나은가 | `train_visual` / `train_both`에서 factorized vs selective_gate_only vs selective |
-| **E6** | 효과가 dropout 증강이 아닌가 | selective vs camera_dropout_random (같은 비율) |
-| **E7** | 다른 policy로 일반화되는가 | 핵심 조건을 SmolVLA(`configs/train/cabinet_smolvla.yaml`)로 반복 |
-
-### 4.3 공정성 규칙
-
-- 모든 조건은 같은 에피소드, 같은 step 수, 같은 seed 집합(`eval.seeds: [1000, 1001, 1002]`)을 씁니다.
-- `α`, `β`, `w_min`, `threshold`는 **validation에서만** 튜닝합니다. test와 rollout seed는 튜닝에 쓰지 않습니다.
-- rollout은 모든 조건이 같은 `rollout_start_seed`를 써서 같은 초기 상태에서 비교합니다.
-- 결과는 seed × 에피소드 bootstrap CI로 보고합니다. "좋아졌다"는 CI가 겹치지 않을 때만 주장합니다.
-
----
+| E1 | 점수가 맞는 오염에만 반응하는가 | 점수 AUROC (v1 + 오염 정답) |
+| E2 | 가중 학습이 policy를 좋게 하는가 | offline (v1 test), closed loop (gym-aloha) |
+| E3 | 오염 비율이 늘수록 이득이 커지는가 | closed loop |
+| E4 | 인식 confidence가 품질과 다른 정보를 주는가 (C2) | 점수 + offline |
+| E5 / E6 | 카메라 단위 선택이 샘플 단위 가중보다, 그리고 무작위 dropout보다 나은가 (C3) | offline (v1, 카메라 3대) |
+| E7 | SmolVLA와 다른 작업으로 일반화되는가 | offline + closed loop |
 
 ## 5. 실행
 
@@ -194,7 +179,21 @@ svdt train -c configs/train/cabinet_v1_act.yaml -c configs/weighting/factorized.
 svdt train -c configs/train/cabinet_v1_act.yaml -c configs/weighting/selective_gate_only.yaml
 svdt train -c configs/train/cabinet_v1_act.yaml -c configs/weighting/camera_dropout_random.yaml
 svdt train -c configs/train/cabinet_v1_act.yaml -c configs/weighting/uniform.yaml -o selective_input.gating=off
+
+# 상한선, 통제, baseline
+svdt train -c configs/train/cabinet_v1_act.yaml -c configs/weighting/oracle.yaml
+svdt train -c configs/train/cabinet_v1_act.yaml -c configs/weighting/factorized_shuffled.yaml
+svdt train -c configs/train/cabinet_v1_act.yaml -c configs/weighting/small_loss.yaml
+
+# offline 평가: v1 test 저장소(원본 10편)에서 action chunk 오차
+svdt policy-eval -c configs/train/cabinet_v1_act.yaml outputs/train/<run>/final --split test
+svdt compare outputs/eval/policy_eval__<runA>__test.json outputs/eval/policy_eval__<runB>__test.json
+
+# 깨끗한 쌍 비교(E4): 오염 프레임의 점수 − train_clean의 같은 원본 프레임 점수
+svdt paired-eval -c configs/dataset/cabinet_v1_train_visual.yaml
 ```
+
+`policy-eval`은 프레임마다 policy가 예측한 chunk 전체를 기록된 action과 데이터셋 단위(관절 라디안)로 비교합니다. 출력에는 전체 MAE, 첫 step MAE, gripper/arm MAE, horizon별 MAE, 에피소드별 MAE와 bootstrap CI가 들어 있습니다. `compare`는 두 결과를 에피소드 단위로 짝지어 차이의 95% CI를 냅니다. 실행마다 `-o train.output_dir=...`를 다르게 주어야 결과가 덮어써지지 않습니다.
 
 ### 5.3 gym-aloha (closed loop)
 
@@ -230,13 +229,16 @@ src/svdt/
   data/        backends (LeRobot/local v3/hub rows/synthetic), corrupt (가상 변형 + v1 레시피 op),
                export (변형을 실제 LeRobot 데이터셋으로), team_hub (v1 정답 복원), splits
   scoring/     visibility (v_t), reliability (c_t), confidence (q_perception), image_quality, sidecar
-  weighting/   weights (샘플·factorized), selective (C3: 카메라 신뢰도·gate·가중), loss, sample_weighter
+  weighting/   weights (샘플·factorized·oracle·shuffle·small-loss), selective (C3: 카메라 신뢰도·gate·가중),
+               loss, sample_weighter
   train/       svdt 학습 루프 (ACT/SmolVLA, 단계별 가중 + 카메라 gate), reference trainer
-  eval/        score_eval (AUROC), confidence, metrics, rollout (gym-aloha closed loop)
+  eval/        score_eval (AUROC), confidence, metrics, rollout (gym-aloha closed loop),
+               policy_eval (offline chunk 오차, paired 비교), paired (깨끗한 쌍과의 점수 차이)
 configs/
   dataset/     cabinet.yaml, cabinet_v1*.yaml (팀 v1), aloha_sim_*.yaml (benchmark)
   corruptions/ default, strength_sweep, v1_sim (v1 레시피의 sim 재현)
-  weighting/   uniform … factorized, selective, selective_gate_only, camera_dropout_random
+  weighting/   uniform … factorized, selective, selective_gate_only, camera_dropout_random,
+               oracle, small_loss, factorized_shuffled
   train/       cabinet_act, cabinet_smolvla, cabinet_v1_act, sim_insertion_act
 ```
 
@@ -245,20 +247,23 @@ configs/
 ## 7. 현재 상태와 한계
 
 **검증된 것**
-- 새 기능의 테스트 13개를 포함해 187개가 통과합니다. 12개는 lerobot이 필요해 건너뜁니다.
-  - 새 테스트가 다루는 범위: 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry
-- v1 정답 복원 결과가 팀 문서의 수치(17,940 / 450 / 15 / 150)와 일치합니다.
+- 테스트 210개가 통과합니다(로컬, lerobot 없이). GPU 서버에서는 lerobot이 필요한 테스트까지 216개가 통과했습니다. 12개는 lerobot이 필요해 건너뜁니다.
+  - 새 테스트 34개가 다루는 범위: 깨끗한 쌍 짝짓기와 통제, 평가 리포트의 학습 방법 표기, 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry, oracle·shuffled·small-loss 가중, offline 평가의 오차 집계와 paired 비교
+- v1 데이터 6개 저장소를 모두 받았습니다(학습 조건마다 65편 / 97,175프레임). 정답 복원 결과는 팀 문서의 수치(17,940 / 450 / 15 / 150)와 일치합니다.
 
-**아직 실제로 돌려보지 않은 것** (이 PC에는 torch, lerobot, gym-aloha가 없습니다)
-- `svdt rollout`과 `svdt export-variants`는 lerobot 0.6.1 소스를 읽고 API에 맞춰 작성했습니다. 하지만 실행은 GPU 머신에서 처음 하게 됩니다. 첫 실행 때 짧은 smoke test(`--episodes 2`, `export-variants --episodes 0-3`)를 권장합니다.
-- 학습 루프의 카메라 gate 삽입 지점도 같은 이유로 실제 학습에서는 아직 실행되지 않았습니다. 다만 같은 gate 코드가 numpy batch에서 검증됐습니다.
+**GPU에서 확인한 것과 아직 안 한 것** (2026-12-10, AWS `g5.2xlarge`)
+- 확인함: ACT 학습 루프(uniform, small-loss 활성 상태, random 카메라 gate), `policy-eval`, `compare`. 결과는 [docs/aws-gpu.md](docs/aws-gpu.md)에 있습니다.
+- 아직 안 함: 점수 산출(`svdt score`, detector)과 그 sidecar가 필요한 `factorized`·`selective`·`oracle` 학습, trust gate, `export-variants`, `rollout`, SmolVLA. 이 부분은 lerobot 0.6.1 소스에 맞춰 작성했지만 실제 실행은 아직 하지 않았습니다.
+
+**알아 둘 한계**
+- `oracle`은 오염 정답을 쓰므로 상한선으로만 보고합니다. 배포 가능한 방법으로 비교하면 안 됩니다.
+- sim 변형(`export-variants`)의 복합 오염(영상 + 행동)은 manifest에 프레임 목록이 하나뿐입니다. 그래서 oracle이 그 구간을 두 축 모두 오염된 것으로 처리합니다. v1 manifest는 축별로 분리되어 있어 이 문제가 없습니다.
+- SmolVLA는 chunk를 샘플링하므로 `policy-eval` 값에 샘플링 잡음이 있습니다(seed는 고정). ACT는 결정적입니다.
+- offline action 오차는 대리 지표입니다. 성공률은 gym-aloha rollout으로만 잽니다.
 
 **아직 없는 것 (다음 작업)**
-1. **Oracle weighting**: manifest 정답으로 만든 가중치(상한)
-2. **Shuffled-weight control**: 같은 가중치 분포를 무작위 배정
-3. **Small-loss baseline**: loss 기반 재가중
-4. **Offline policy 평가 명령**: v1 `test` 저장소에서 action MAE. 지금은 `metrics.action_mae`만 있고 실행 명령이 없습니다.
-5. **LIBERO closed-loop**: 카메라 2대로 C3의 closed-loop 검증. lerobot 0.6.1의 `libero` env를 쓰며 Linux 전용입니다.
-6. 기존 테스트 2개가 이번 작업 전부터 실패합니다(`test_env_command_reports_capabilities`, `test_variant_dataset_id_encodes_spec_and_seed`).
+1. **LIBERO closed-loop**: 카메라 2대로 C3의 closed-loop 검증. lerobot 0.6.1의 `libero` env를 쓰며 Linux 전용입니다.
+
+GPU 작업은 AWS EC2에서 돌립니다. 서버 구성과 절차는 [docs/aws-gpu.md](docs/aws-gpu.md)에 있습니다. 2026-12-10에 이 절차로 GPU smoke를 돌렸고, 학습 루프(uniform, small-loss, 카메라 gate)와 `policy-eval`·`compare`가 실제로 동작함을 확인했습니다.
 
 세부 문서: [docs/confidence.md](docs/confidence.md), [docs/datasets.md](docs/datasets.md), [docs/aloha-cabinet.md](docs/aloha-cabinet.md)

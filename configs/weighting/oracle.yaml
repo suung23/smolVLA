@@ -1,0 +1,11 @@
+# Upper bound, not a method: weights come from the corruption ground truth
+# (dataset.corruption_manifest). A visually corrupted frame gets w_obs = w_min,
+# a corrupted action gets w_act = w_min, everything else 1; combined per chunk
+# step like factorized:  w[i,k] = w_obs(t_i) * w_act(t_i + k).
+# Report results as "fraction of the uniform -> oracle gap closed".
+weighting:
+  method: oracle
+  w_min: 0.15
+  chunk_alignment: anchor
+selective_input:
+  gating: "off"

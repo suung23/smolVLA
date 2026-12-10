@@ -212,9 +212,24 @@ def make_weighter(
     device: Any = None,
 ) -> TrustSampleWeighter | None:
     """Build the sample weighter, or ``None`` for the uniform baseline."""
-    if cfg.weighting.method == "uniform":
+    if cfg.weighting.method in {"uniform", "small_loss"}:
+        # small_loss has no precomputed weights: the loop ranks each batch.
         return None
     register_with_lerobot()
+    manifest = None
+    if cfg.weighting.method == "oracle":
+        from ..io_utils import read_json
+
+        path = Path(
+            cfg.dataset.corruption_manifest
+            or Path(cfg.paths.manifest_dir) / "corruption_manifest.json"
+        )
+        manifest = read_json(path)
+        if not isinstance(manifest, dict):
+            raise FileNotFoundError(
+                f"weighting.method=oracle: no corruption manifest at {path}. Run "
+                "`svdt team-manifest` (v1 Hub repos) or `svdt corrupt` first."
+            )
     return TrustSampleWeighter(
         sidecar,
         cfg.weighting,
@@ -223,6 +238,7 @@ def make_weighter(
         device=device,
         selective=cfg.selective_input,
         cameras=[c.key for c in cfg.dataset.cameras],
+        corruption_manifest=manifest,
     )
 
 
@@ -244,7 +260,7 @@ def needs_sidecar(cfg: Config) -> bool:
     """Weighting or trust-matched camera gating reads the score sidecar."""
     gating = cfg.selective_input
     return (
-        cfg.weighting.method != "uniform"
+        cfg.weighting.method not in {"uniform", "small_loss"}
         or gating.gating == "trust"
         or (gating.gating == "random" and gating.random_drop_rate is None)
     )
@@ -446,7 +462,10 @@ def _run_with_lerobot(
     from lerobot.utils.collate import lerobot_collate_fn
 
     from ..weighting.loss import torch_step_weighted_loss, torch_weighted_per_sample_loss
+    from ..weighting.weights import small_loss_batch_weights
     from .policy_losses import elementwise_losses, per_sample_losses
+
+    small_loss = cfg.weighting.method == "small_loss"
 
     device = torch.device(plan.device)
     torch.manual_seed(cfg.train.seed)
@@ -545,7 +564,31 @@ def _run_with_lerobot(
                 weight_stats.update(camera_gate.apply(batch))
             processed = preprocessor(batch)
             with autocast():
-                if weighter is None:
+                if small_loss:
+                    # Loss-based baseline: rank this batch by its own detached
+                    # per-sample loss; no score sidecar is involved.
+                    per_sample, valid_steps, terms = per_sample_losses(policy, processed)
+                    active = step >= cfg.weighting.small_loss_warmup_steps
+                    w_np, sl_info = small_loss_batch_weights(
+                        per_sample.detach().float().cpu().numpy(),
+                        fraction=cfg.weighting.small_loss_fraction if active else 0.0,
+                        w_min=cfg.weighting.w_min,
+                    )
+                    weights = torch.as_tensor(w_np, device=per_sample.device)
+                    loss, info = torch_weighted_per_sample_loss(
+                        per_sample,
+                        weights,
+                        valid_steps=valid_steps,
+                        padding_normalization=cfg.weighting.padding_normalization,
+                    )
+                    if terms is not None:
+                        loss = terms.add_regularizer(loss)
+                        weight_stats.update(terms.info)
+                    weight_stats.update(info)
+                    weight_stats.update(sl_info)
+                    weight_stats["type"] = "small_loss"
+                    weight_stats["mean_weight"] = round(float(w_np.mean()), 6)
+                elif weighter is None:
                     loss, _ = policy.forward(processed)
                 elif weighter.per_step:
                     terms = elementwise_losses(policy, processed)
@@ -623,7 +666,18 @@ def _run_with_lerobot(
                 else "fresh pipeline fitted to dataset.meta.stats"
             ),
         },
-        "weighting": weighter.get_stats() if weighter is not None else {"type": "uniform"},
+        "weighting": (
+            weighter.get_stats()
+            if weighter is not None
+            else {
+                "type": "small_loss",
+                "small_loss_fraction": cfg.weighting.small_loss_fraction,
+                "small_loss_warmup_steps": cfg.weighting.small_loss_warmup_steps,
+                "w_min": cfg.weighting.w_min,
+            }
+            if small_loss
+            else {"type": "uniform"}
+        ),
         "selective_input": camera_gate.get_stats() if camera_gate is not None else {"gating": "off"},
         "plan": plan.to_dict(),
     }

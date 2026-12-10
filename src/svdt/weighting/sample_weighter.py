@@ -25,6 +25,8 @@ from .weights import (
     WeightResult,
     chunk_weights,
     compute_weights,
+    oracle_weights,
+    shuffle_weight_result,
     v_model_score_terms,
     weight_report,
 )
@@ -68,8 +70,10 @@ class TrustSampleWeighter:
         max_missing_fraction: float = 0.05,
         selective: SelectiveInputConfig | None = None,
         cameras: Sequence[str] | None = None,
+        corruption_manifest: Mapping[str, Any] | None = None,
     ) -> None:
-        """``selective``/``cameras`` are needed only for ``method: selective``."""
+        """``selective``/``cameras`` are needed only for ``method: selective``,
+        ``corruption_manifest`` only for ``method: oracle``."""
         cfg.validate()
         self.cfg = cfg
         self.sidecar = sidecar
@@ -91,6 +95,13 @@ class TrustSampleWeighter:
             self.weights = selective_weights(
                 cfg, sidecar, trust, trust_keep_mask(trust, selective)
             )
+        elif cfg.method == "oracle":
+            if corruption_manifest is None:
+                raise ValueError(
+                    "weighting.method=oracle needs the corruption manifest "
+                    "(dataset.corruption_manifest, or svdt corrupt's manifest)"
+                )
+            self.weights = oracle_weights(cfg, keys=sidecar.keys, manifest=corruption_manifest)
         else:
             self.weights = compute_weights(
                 cfg,
@@ -100,6 +111,8 @@ class TrustSampleWeighter:
                 q_perception=sidecar.q_perception,
                 v_model_score_terms=v_model_score_terms(sidecar.meta),
             )
+        if cfg.shuffle_seed is not None:
+            self.weights = shuffle_weight_result(self.weights, cfg.shuffle_seed)
         self._lookup: dict[str, int] = {str(k): i for i, k in enumerate(sidecar.keys)}
         self._w = np.asarray(self.weights.w, dtype=np.float64)
         self._w_act = (

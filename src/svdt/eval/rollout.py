@@ -311,27 +311,13 @@ def run_checkpoint_rollout(
     """
     import torch
     from lerobot.envs import make_env, make_env_config, make_env_pre_post_processors
-    from lerobot.policies import get_policy_class, make_pre_post_processors
-    from lerobot.configs.policies import PreTrainedConfig
     from lerobot.scripts.lerobot_eval import eval_policy_all
 
-    from ..env_info import resolve_device
+    from .policy_eval import load_checkpoint
 
     resolved_type, kwargs = resolve_rollout_env(repo_id, env_type, env_kwargs)
     env_cfg = make_env_config(resolved_type, **kwargs)
-
-    dev = resolve_device(device)
-    policy_cfg = PreTrainedConfig.from_pretrained(checkpoint)
-    policy_cfg.pretrained_path = checkpoint
-    policy_cfg.device = dev
-    policy = get_policy_class(policy_cfg.type).from_pretrained(checkpoint, config=policy_cfg)
-    policy.to(dev)
-    policy.eval()
-    preprocessor, postprocessor = make_pre_post_processors(
-        policy_cfg=policy_cfg,
-        pretrained_path=checkpoint,
-        preprocessor_overrides={"device_processor": {"device": str(dev)}},
-    )
+    policy, policy_cfg, preprocessor, postprocessor, _ = load_checkpoint(checkpoint, device)
     env_pre, env_post = make_env_pre_post_processors(env_cfg=env_cfg, policy_cfg=policy_cfg)
     envs = make_env(env_cfg, n_envs=n_envs)
     try:

@@ -12,6 +12,9 @@
     svdt team-manifest            corruption ground truth for the team's v1 Hub repos
     svdt export-variants          write a corruption mixture as a LeRobot dataset
     svdt rollout                  closed-loop success rate of a checkpoint (gym-aloha)
+    svdt policy-eval              offline action-chunk error of a checkpoint on val/test
+    svdt compare                  paired per-episode comparison of two policy-eval reports
+    svdt paired-eval              score change vs the clean copy of the same frame (v1 repos)
     svdt viz                      mask overlays and score timelines
     svdt check-leakage            prove no episode leaks across splits
 
@@ -1019,6 +1022,160 @@ def cmd_rollout(args: argparse.Namespace) -> int:
     return 0
 
 
+def _trained_with(checkpoint: str, cfg: Config) -> dict[str, Any]:
+    """How the checkpoint was trained, read from its run's train_plan.json.
+
+    The config given to ``policy-eval`` only says where to evaluate; the run
+    being evaluated may have used any weighting method, so labelling the report
+    from the eval config would mislabel it.
+    """
+    plan_path = Path(checkpoint).parent / "train_plan.json"
+    trained = (read_json(plan_path, {}) or {}).get("environment", {}).get("config") or {}
+    if not trained:
+        print(
+            f"warning: {plan_path} not found; the report's training labels come from "
+            "the eval config and may not describe this checkpoint",
+            file=sys.stderr,
+        )
+        trained = cfg.to_dict()
+    weighting = trained.get("weighting") or {}
+    return {
+        "train_condition": (trained.get("dataset") or {}).get("name"),
+        "weighting_method": weighting.get("method"),
+        "weighting_shuffle_seed": weighting.get("shuffle_seed"),
+        "selective_input_gating": (trained.get("selective_input") or {}).get("gating"),
+        "training_labels_from": str(plan_path) if plan_path.exists() else "eval config",
+    }
+
+
+def cmd_policy_eval(args: argparse.Namespace) -> int:
+    """Offline action-chunk error of a checkpoint on held-out episodes."""
+    from .eval.policy_eval import resolve_eval_dataset, run_policy_eval
+
+    cfg = _load(args)
+    target = resolve_eval_dataset(cfg, args.split)
+    result = run_policy_eval(
+        args.checkpoint,
+        repo_id=target["repo_id"],
+        root=target["root"],
+        episodes=target["episodes"],
+        revision=target["revision"],
+        batch_size=args.batch_size or cfg.eval.batch_size,
+        num_workers=cfg.eval.num_workers,
+        stride=args.stride,
+        device=cfg.policy.device,
+        seed=args.seed,
+        gripper_indices=cfg.dataset.gripper_action_indices,
+        max_batches=args.max_batches,
+    )
+    result.update({"split": args.split} | _trained_with(args.checkpoint, cfg))
+    out = Path(
+        args.out
+        or Path(cfg.eval.output_dir) / f"policy_eval__{Path(args.checkpoint).parent.name}__{args.split}.json"
+    )
+    write_json(out, result)
+    brief = {
+        k: result.get(k)
+        for k in (
+            "action_mae", "first_step_mae", "gripper_mae", "arm_mae",
+            "episode_mae_mean", "episode_mae_ci95_bootstrap", "n_chunks", "n_episodes",
+            "eval_repo", "stochastic_policy", "truncated_at_max_batches",
+        )
+    }
+    _emit(brief | {"report": str(out)})
+    return 0
+
+
+def cmd_compare(args: argparse.Namespace) -> int:
+    """Paired per-episode difference between two policy-eval reports (A - B)."""
+    from .eval.policy_eval import paired_episode_difference
+
+    a, b = read_json(Path(args.a)), read_json(Path(args.b))
+    for name, rep in (("A", a), ("B", b)):
+        if not isinstance(rep, dict) or "per_episode_mae" not in rep:
+            raise ValueError(f"report {name} is not a policy-eval report")
+    if a.get("eval_repo") != b.get("eval_repo") or a.get("stride") != b.get("stride"):
+        raise ValueError(
+            "the two reports were not evaluated on the same data: "
+            f"{a.get('eval_repo')} stride {a.get('stride')} vs {b.get('eval_repo')} stride {b.get('stride')}"
+        )
+    diff = paired_episode_difference(a["per_episode_mae"], b["per_episode_mae"])
+    _emit(
+        {
+            "a": {"report": args.a, "method": a.get("weighting_method"), "action_mae": a.get("action_mae")},
+            "b": {"report": args.b, "method": b.get("weighting_method"), "action_mae": b.get("action_mae")},
+            "difference_a_minus_b": diff,
+            "reading": "negative mean_difference = A has the lower error; claim it only if excludes_zero",
+        }
+    )
+    return 0
+
+
+def cmd_paired_eval(args: argparse.Namespace) -> int:
+    """Score of a corrupted frame minus the score of its clean twin in train_clean."""
+    from .eval.paired import paired_score_report
+    from .scoring.sidecar import load_sidecar
+
+    cfg = _load(args)
+    if not cfg.dataset.root:
+        raise ValueError("dataset.root must point at the downloaded v1 repo")
+    variant_root = Path(cfg.dataset.root)
+    clean_root = Path(args.clean_root or variant_root.parent / "aloha-cabinet-v1-train_clean")
+    maps = {}
+    for label, repo in (("variant", variant_root), ("clean", clean_root)):
+        path = repo / "source_episode_map.json"
+        if not path.exists():
+            raise FileNotFoundError(f"{path} not found: paired-eval needs the {label} repo's episode map")
+        maps[label] = json.loads(path.read_text(encoding="utf-8"))
+
+    variant_id = args.sidecar_id or cfg.dataset.name
+    clean_id = args.clean_sidecar_id
+    if clean_id is None:
+        for suffix in ("train_visual", "train_action", "train_both"):
+            if variant_id.endswith(suffix):
+                clean_id = variant_id[: -len(suffix)] + "train_clean"
+        if clean_id is None:
+            raise ValueError(
+                f"cannot derive the clean sidecar id from {variant_id!r}; pass --clean-sidecar-id"
+            )
+    variant = load_sidecar(cfg.paths.sidecar_root, variant_id)
+    clean = load_sidecar(cfg.paths.sidecar_root, clean_id)
+    if variant.meta.get("stride") != clean.meta.get("stride"):
+        print(
+            f"warning: scoring stride differs ({variant.meta.get('stride')} vs "
+            f"{clean.meta.get('stride')}); only frames scored in both are compared",
+            file=sys.stderr,
+        )
+
+    manifest = read_json(_corruption_manifest_path(cfg))
+    if not isinstance(manifest, dict) or not manifest.get("variants"):
+        raise FileNotFoundError(
+            f"{_corruption_manifest_path(cfg)} not found or empty; run `svdt team-manifest` first"
+        )
+    report = paired_score_report(
+        variant,
+        clean,
+        variant_map=maps["variant"],
+        clean_map=maps["clean"],
+        manifest=manifest,
+        series=args.scores or None,
+        seed=args.seed,
+    )
+    out = Path(args.out or Path(cfg.eval.output_dir) / f"paired_eval__{variant_id}.json")
+    write_json(out, report)
+    brief = {
+        group: {
+            name: {k: stats.get(k) for k in ("mean_difference", "ci95_episode_bootstrap", "standardized_effect")}
+            for name, stats in entry["scores"].items()
+            if name in ("v", "c", "q_perception")
+        }
+        | {"n_frames_matched": entry["n_frames_matched"]}
+        for group, entry in report["groups"].items()
+    }
+    _emit({"report": str(out), "matching": report["matching"], "control_check": report["control_check"]["passed"], "groups": brief})
+    return 0
+
+
 def cmd_viz(args: argparse.Namespace) -> int:
     from .scoring.segmentation import make_segmentation_backend
     from .scoring.sidecar import load_sidecar
@@ -1295,6 +1452,32 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--render", type=int, default=0, help="episodes to save as video")
     p.add_argument("--out")
     p.set_defaults(func=cmd_rollout)
+
+    p = sub.add_parser("policy-eval", help="offline action-chunk error of a checkpoint")
+    _add_config_args(p)
+    p.add_argument("checkpoint", help="checkpoint dir written by svdt train (e.g. .../final)")
+    p.add_argument("--split", choices=["val", "test"], default="test")
+    p.add_argument("--stride", type=int, default=5, help="evaluate every N-th frame")
+    p.add_argument("--batch-size", type=int, default=None)
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--max-batches", type=int, default=None, help="smoke-test limit")
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_policy_eval)
+
+    p = sub.add_parser("compare", help="paired per-episode comparison of two policy-eval reports")
+    p.add_argument("a", help="policy-eval report A")
+    p.add_argument("b", help="policy-eval report B")
+    p.set_defaults(func=cmd_compare)
+
+    p = sub.add_parser("paired-eval", help="score change vs the clean copy of the same frame")
+    _add_config_args(p)
+    p.add_argument("--sidecar-id", help="variant sidecar (default: dataset.name)")
+    p.add_argument("--clean-sidecar-id", help="default: the train_clean sidecar of the same family")
+    p.add_argument("--clean-root", help="local train_clean repo (default: sibling of dataset.root)")
+    p.add_argument("--scores", nargs="*", help="limit to these score columns")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--out")
+    p.set_defaults(func=cmd_paired_eval)
 
     p = sub.add_parser("viz", help="mask overlays and score timelines")
     _add_config_args(p)
