@@ -19,6 +19,13 @@ uname -a
 command -v nvidia-smi >/dev/null && nvidia-smi --query-gpu=name,memory.total,memory.used --format=csv || echo "no nvidia-smi"
 df -h "$ROOT" | tail -1
 
+# torchcodec (LeRobot's default video decoder) loads the system FFmpeg libraries;
+# without them it falls back to the much slower pyav decoder.
+if ! ldconfig -p | grep -q libavutil; then
+  echo "== installing ffmpeg"
+  sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg
+fi
+
 if ! command -v uv >/dev/null; then
   echo "== installing uv"
   curl -LsSf https://astral.sh/uv/install.sh | sh

@@ -1,0 +1,128 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  svdt GPU host - one EC2 GPU instance reached only through SSM (no SSH key, no
+  inbound port), plus a private S3 bucket for code, data and results.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: g5.2xlarge
+    AllowedValues: [g5.xlarge, g5.2xlarge, g5.4xlarge, g6.xlarge, g6.2xlarge, g6e.xlarge, g6e.2xlarge]
+    Description: >-
+      g5.2xlarge = 1x A10G (24 GB class), 8 vCPU, 32 GiB. The 8 vCPUs matter - three
+      camera streams are decoded on the CPU. g6e.* = 1x L40S (48 GB class).
+  VolumeSizeGiB:
+    Type: Number
+    Default: 300
+    MinValue: 150
+    Description: Root volume. Datasets are about 6 GB; checkpoints and the Python environment take the rest.
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/deeplearning/ami/x86_64/base-oss-nvidia-driver-gpu-ubuntu-22.04/latest/ami-id
+    Description: Deep Learning Base AMI (NVIDIA driver preinstalled). torch comes from the project's own venv.
+  StopWhenIdle:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Stop the instance after one hour below 3 percent CPU, so a forgotten host stops costing GPU hours.
+
+Conditions:
+  IdleStop: !Equals [!Ref StopWhenIdle, "true"]
+
+Resources:
+  Bucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+
+  HostRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: project-bucket
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [s3:ListBucket, s3:GetBucketLocation]
+                Resource: !GetAtt Bucket.Arn
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+                Resource: !Sub ${Bucket.Arn}/*
+
+  HostProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref HostRole]
+
+  HostSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: svdt GPU host - no inbound, access is through SSM only
+
+  Host:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref HostProfile
+      SecurityGroupIds: [!GetAtt HostSecurityGroup.GroupId]
+      MetadataOptions:
+        HttpTokens: required
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: !Ref VolumeSizeGiB
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: svdt-gpu-host
+
+  IdleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: IdleStop
+    Properties:
+      AlarmDescription: Stop the svdt GPU host after one hour of near-zero CPU
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: InstanceId
+          Value: !Ref Host
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 12
+      Threshold: 3
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+        - !Sub arn:${AWS::Partition}:automate:${AWS::Region}:ec2:stop
+
+Outputs:
+  InstanceId:
+    Value: !Ref Host
+  BucketName:
+    Value: !Ref Bucket
