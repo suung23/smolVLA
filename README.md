@@ -258,13 +258,43 @@ configs/
 ## 7. 현재 상태와 한계
 
 **검증된 것**
-- 테스트 222개가 통과합니다(로컬, lerobot 없이). GPU 서버에서는 lerobot이 필요한 테스트까지 216개가 통과했습니다. 12개는 lerobot이 필요해 건너뜁니다.
-  - 새 테스트 46개가 다루는 범위: detector 확인(에피소드 선택, 검출 통계, 프롬프트 없는 역할 처리), sweep(plan 전개, GPU 분배, 이어서 실행, 실패 격리)과 집계(crossed bootstrap, McNemar), 깨끗한 쌍 짝짓기와 통제, 평가 리포트의 학습 방법 표기, 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry, oracle·shuffled·small-loss 가중, offline 평가의 오차 집계와 paired 비교
+- 테스트 222개가 통과합니다(로컬, lerobot·PyAV 없이 13개 건너뜀). H100 서버에서는 lerobot·PyAV가 필요한 테스트까지 235개가 통과했습니다(2026-12-11).
+  - 새 테스트 50개가 다루는 범위: AV1 영상의 PyAV 대체 디코딩, detector 확인(에피소드 선택, 검출 통계, 프롬프트 없는 역할 처리), sweep(plan 전개, GPU 분배, 이어서 실행, 실패 격리)과 집계(crossed bootstrap, McNemar), 깨끗한 쌍 짝짓기와 통제, 평가 리포트의 학습 방법 표기, 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry, oracle·shuffled·small-loss 가중, offline 평가의 오차 집계와 paired 비교
 - v1 데이터 6개 저장소를 모두 받았습니다(학습 조건마다 65편 / 97,175프레임). 정답 복원 결과는 팀 문서의 수치(17,940 / 450 / 15 / 150)와 일치합니다.
 
-**GPU에서 확인한 것과 아직 안 한 것** (2026-12-10, AWS `g5.2xlarge`)
-- 확인함: ACT 학습 루프(uniform, small-loss 활성 상태, random 카메라 gate), `policy-eval`, `compare`. 결과는 [docs/aws-gpu.md](docs/aws-gpu.md)에 있습니다.
-- 아직 안 함: 점수 산출(`svdt score`, detector)과 그 sidecar가 필요한 `factorized`·`selective`·`oracle` 학습, trust gate, `export-variants`, `rollout`, SmolVLA. 이 부분은 lerobot 0.6.1 소스에 맞춰 작성했지만 실제 실행은 아직 하지 않았습니다.
+**진행 상황 (2026-12-11 11:45 기준, H100 서버)**
+
+| 단계 | 상태 | 결과 / 다음 할 일 |
+|---|---|---|
+| H100 환경 | 완료 | torch 2.7.1 + CUDA 12.6, GPU 합성곱 확인, 테스트 235개 통과. 서버 OpenCV가 AV1을 못 풀어 PyAV로 자동 전환합니다 |
+| P0-3 detector 확인 | **실행 완료, 검토 대기** | overlay 9장: `outputs/h100/detector_check/` (git에는 없음). 아래 "detector 확인에서 본 것" 참고 |
+| `sweep_smoke` (도구 확인) | 통과 | 4/4 run 학습 + 평가 + 집계 정상. 200 step이라 수치는 의미 없음 |
+| E2 `e2_scorefree` (uniform, small_loss × 4조건 × 3 seed) | **실행 중** (GPU 7, 6, 3) | 24개 중 9개 완료, 3개 학습 중. run당 학습 약 2.7시간 + 평가 8분 |
+| P0-4 전체 점수 산출 | 보류 | detector 검토 후 시작. 검출기만 조건당 약 9.7시간으로 추정(작은 표본, 모델 로딩 포함이라 과대 추정일 수 있음) |
+| E2 점수 기반 방법(`factorized`, `selective`, `oracle` 등) | 대기 | 점수 산출 후 `configs/sweeps/e2_priority1.yaml` |
+
+E2 중간 결과 (test 10편, offline action MAE, 낮을수록 좋음, seed 3개 × 에피소드 crossed bootstrap 95% CI):
+
+| 방법 \ 학습 조건 | both | clean |
+|---|---|---|
+| uniform | 0.0711 [0.0665, 0.0756] | 0.0710 [0.0659, 0.0766] |
+| small_loss | 0.0726 [0.0676, 0.0778] | (학습 중) |
+| small_loss − uniform (paired) | +0.0015 [−0.0004, +0.0035] | |
+
+- 아직 결론을 내릴 단계는 아닙니다. 다만 `both`(오염 포함)와 `clean`으로 학습한 uniform의 오차가 거의 같습니다. 이 offline 지표가 학습 데이터의 오염에 둔감할 수 있다는 신호입니다. visual·action 조건이 끝나면 다시 봅니다. 차이가 계속 안 보이면 오염 구간 프레임만 따로 보는 지표나 closed-loop(gym-aloha)에 더 무게를 둬야 합니다.
+
+**detector 확인에서 본 것** (Grounding DINO tiny, box 마스크, 깨끗한/수증기/가림 에피소드 × 카메라 3대 × 8프레임)
+- cam_high(오염이 들어간 카메라)의 검출률이 수증기·가림 에피소드에서도 1.0이고 confidence도 0.42–0.55로 거의 같습니다. 이대로면 visibility 점수가 오염 프레임을 구분하지 못할 수 있습니다.
+- 가림 에피소드(ep11)에서 병이 pot 앞을 가려도 pot이 box를 통째로 받습니다(0.55). box 마스크는 가려진 부분을 반영하지 못합니다.
+- "the cabinet door"가 조리대 아래 서랍에 잡혀 object 검출률을 높입니다. 수증기 에피소드 첫 프레임에서는 gripper box가 전자레인지에 붙었습니다.
+- 검토 후 고를 것: 프롬프트 수정, threshold 상향, box 대신 SAM 마스크.
+
+**알게 된 문제**
+- **E2 run은 30,000 step이 아니라 20,000 step으로 학습되고 있습니다.** sweep은 설정을 `학습 설정 → 조건 설정 → 방법 설정` 순으로 겹칩니다. 그런데 조건 설정(`cabinet_v1_train_*.yaml`)이 `defaults`로 `base.yaml`을 다시 불러와 `cabinet_v1_act.yaml`의 `train.steps: 30000`과 `num_workers: 4`를 `20000`, `2`로 되돌립니다. 바뀌는 값은 이 둘과 sweep이 따로 정하는 값(seed, 출력 폴더)뿐이고 모든 run이 같은 조건이라 방법 간 비교는 공정합니다. 고칠지(30,000으로 맞추고 끝난 run을 다시 학습) 20,000을 E2 설정으로 확정할지는 결정이 필요합니다. 섞이면 안 되므로 그때까지 설정은 바꾸지 않습니다.
+- 학습 속도는 GPU가 아니라 CPU의 AV1 디코딩에 묶여 있습니다(GPU 사용률 0–3%). 영상을 한 번 풀어 캐시하면 몇 배 빨라질 수 있습니다(`/data2` 여유 376 GB). 공용 서버라 `num_workers`를 늘리는 것은 신중해야 합니다.
+- `.gitignore`의 `data/`가 `src/svdt/data/`까지 막아 `svdt.data` 패키지가 저장소에 빠져 있었습니다. 5070256에서 고쳤습니다.
+
+**아직 GPU에서 안 한 것**: 점수 산출(`svdt score`)과 그 sidecar가 필요한 학습, trust gate, `export-variants`, `rollout`, SmolVLA. AWS `g5.2xlarge`에서 2026-12-10에 확인한 내용은 [docs/aws-gpu.md](docs/aws-gpu.md)에 있습니다.
 
 **알아 둘 한계**
 - `oracle`은 오염 정답을 쓰므로 상한선으로만 보고합니다. 배포 가능한 방법으로 비교하면 안 됩니다.
@@ -272,9 +302,12 @@ configs/
 - SmolVLA는 chunk를 샘플링하므로 `policy-eval` 값에 샘플링 잡음이 있습니다(seed는 고정). ACT는 결정적입니다.
 - offline action 오차는 대리 지표입니다. 성공률은 gym-aloha rollout으로만 잽니다.
 
-**아직 없는 것 (다음 작업)**
-1. **LIBERO closed-loop**: 카메라 2대로 C3의 closed-loop 검증. lerobot 0.6.1의 `libero` env를 쓰며 Linux 전용입니다.
+**다음 작업**
+1. detector overlay 검토 → 설정 확정 → P0-4 점수 산출 → `e2_priority1`, `e2_priority2_3`
+2. E2 학습 step 수 결정(20,000 확정 또는 30,000으로 다시 학습)
+3. 학습 속도: 영상 프레임 캐시
+4. **LIBERO closed-loop**: 카메라 2대로 C3의 closed-loop 검증. lerobot 0.6.1의 `libero` env를 쓰며 Linux 전용입니다.
 
-GPU 작업은 공용 H100 서버([docs/h100.md](docs/h100.md)) 또는 AWS EC2([docs/aws-gpu.md](docs/aws-gpu.md))에서 돌립니다. AWS 절차는 2026-12-10에 이 절차로 GPU smoke를 돌렸고, 학습 루프(uniform, small-loss, 카메라 gate)와 `policy-eval`·`compare`가 실제로 동작함을 확인했습니다.
+GPU 작업은 공용 H100 서버([docs/h100.md](docs/h100.md)) 또는 AWS EC2([docs/aws-gpu.md](docs/aws-gpu.md))에서 돌립니다.
 
 세부 문서: [docs/confidence.md](docs/confidence.md), [docs/datasets.md](docs/datasets.md), [docs/aloha-cabinet.md](docs/aloha-cabinet.md)
