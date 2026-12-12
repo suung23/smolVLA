@@ -71,6 +71,31 @@ def test_trust_gate_masks_only_the_bad_camera():
     assert keep[:, 1].all()
 
 
+def test_strided_detector_frames_are_filled_not_zeroed():
+    # `svdt score --stride 5` writes evidence -1 (not sampled) on the frames in
+    # between; those must borrow the nearest scored frame, not count as misses.
+    sc = _sidecar(n_ep=1, n_fr=10)
+    n = len(sc)
+    sampled = (sc.frame_index % 5) == 0
+    nan = np.float32(np.nan)
+    for cam in (HIGH, LEFT):
+        sc.raw[f"q_image_quality__{cam}"] = np.where(sampled, 0.9, nan).astype(np.float32)
+        sc.raw[f"seg_confidence__object__{cam}"] = np.where(sampled, 0.5, nan).astype(np.float32)
+        sc.raw[f"seg_evidence__object__{cam}"] = np.where(sampled, 1.0, -1.0).astype(np.float32)
+    # a genuine miss on a sampled frame stays evidence of absence
+    sc.raw[f"seg_evidence__object__{HIGH}"][5] = 0.0
+    cfg = _cfg(beta_perception=0.5, beta_image_quality=0.5)
+    trust = camera_trust(sc, [HIGH, LEFT], cfg)
+    assert np.isfinite(trust.u).all()
+    assert np.allclose(trust.u[:, 1], 0.95)  # (0.9 + 1.0) / 2 on every frame
+    # frames 0-2 are nearest to sampled frame 0, frames 3-9 to the miss at frame 5
+    assert np.allclose(trust.u[:3, 0], 0.95)
+    assert np.allclose(trust.u[3:, 0], 0.45)  # miss -> perception 0, image quality 0.9
+    keep = trust_keep_mask(trust, cfg)
+    assert keep[:, 1].all()
+    assert keep[:, 0].tolist() == [True] * 3 + [False] * (n - 3)
+
+
 def test_best_camera_is_always_kept():
     sc = _sidecar()
     sc.raw[f"q_image_quality__{LEFT}"] = np.full(len(sc), 0.05, dtype=np.float32)

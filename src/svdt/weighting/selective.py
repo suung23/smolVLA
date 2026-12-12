@@ -117,8 +117,11 @@ def _perception_for_camera(
         ev_col = f"seg_evidence__{role}__{camera}"
         if ev_col in sidecar.raw:
             ev = np.asarray(sidecar.raw[ev_col], dtype=np.float64)
-            # Sampled and nothing found -> 0 (a miss is evidence); unsampled -> NaN.
-            score = np.where(ev > 0.5, score, np.where(np.isfinite(ev), 0.0, np.nan))
+            # Evidence codes: -1 not sampled (strided frame), 0 nothing found, 1 detected.
+            # Sampled and nothing found -> 0 (a miss is evidence); unsampled -> NaN,
+            # so the stride fill below takes the nearest scored frame instead of 0.
+            sampled = np.isfinite(ev) & (ev >= 0)
+            score = np.where(ev > 0.5, score, np.where(sampled, 0.0, np.nan))
         finite = score[np.isfinite(score) & (score > 0)]
         if finite.size == 0:
             continue

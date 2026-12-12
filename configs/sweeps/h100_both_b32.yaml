@@ -1,0 +1,25 @@
+# H100 main comparison (2026-12-12): train_both x 5 methods x 3 seeds = 15 runs,
+# ACT, batch 32, 20k steps. The earlier e2 uniform runs used batch 8, so uniform
+# is retrained here under the same settings as the other methods.
+# Needs the train_both score sidecar (svdt score --stride 5, confidence-score)
+# for every method except uniform.
+#   svdt sweep configs/sweeps/h100_both_b32.yaml --dry-run
+#   svdt sweep configs/sweeps/h100_both_b32.yaml --gpus 0,1,3,4
+#   svdt aggregate configs/sweeps/h100_both_b32.yaml
+# Separate sweep directory: these runs must not mix with the batch-8 e2 runs.
+name: h100_both_b32
+output_root: outputs/sweeps
+base: [configs/train/cabinet_v1_act.yaml]
+# Applied after every config file, so the condition config's re-import of
+# base.yaml (batch 8, 2 workers) cannot undo them.
+overrides: [train.steps=20000, train.batch_size=32, train.num_workers=8]
+eval: {splits: [test], stride: 5}
+seeds: [1000, 1001, 1002]
+conditions:
+  both: {configs: [configs/dataset/cabinet_v1_train_both.yaml]}
+methods:
+  uniform: {configs: [configs/weighting/uniform.yaml], overrides: [selective_input.gating=off]}
+  combined: {configs: [configs/weighting/combined.yaml], overrides: [selective_input.gating=off]}
+  combined_three_way: {configs: [configs/weighting/combined.yaml], overrides: [weighting.method=combined_three_way, selective_input.gating=off]}
+  factorized: {configs: [configs/weighting/factorized.yaml], overrides: [selective_input.gating=off]}
+  selective: {configs: [configs/weighting/selective.yaml]}
