@@ -7,7 +7,7 @@ Parameters:
   InstanceType:
     Type: String
     Default: g5.2xlarge
-    AllowedValues: [g5.xlarge, g5.2xlarge, g5.4xlarge, g6.xlarge, g6.2xlarge, g6e.xlarge, g6e.2xlarge]
+    AllowedValues: [g5.xlarge, g5.2xlarge, g5.4xlarge, g6.xlarge, g6.2xlarge, g6e.xlarge, g6e.2xlarge, g6e.12xlarge]
     Description: >-
       g5.2xlarge = 1x A10G (24 GB class), 8 vCPU, 32 GiB. The 8 vCPUs matter - three
       camera streams are decoded on the CPU. g6e.* = 1x L40S (48 GB class).
