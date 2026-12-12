@@ -580,6 +580,11 @@ class SelectiveInputConfig:
     #: ``min``: the weaker of the two, so a camera is distrusted when *either*
     #: its image is degraded (steam) *or* its target is hidden (occluder);
     #: a mean lets the unaffected term hide the affected one.
+    #: ``either``: like ``min``, but each term is thresholded on its own
+    #: (with ``threshold_mode: robust``, against its own median and MAD), and
+    #: the camera is masked when any term falls below its threshold. With
+    #: robust thresholds this keeps the wide spread of one term (visibility)
+    #: from loosening the threshold of the other (clarity).
     combine: str = "mean"
     threshold: float = 0.5
     #: ``absolute``: mask when u_c < threshold. ``robust``: mask when u_c falls
@@ -623,8 +628,8 @@ class SelectiveInputConfig:
             raise ValueError(f"selective_input.threshold_mode must be absolute|robust, got {self.threshold_mode!r}")
         if self.robust_k <= 0:
             raise ValueError("selective_input.robust_k must be positive")
-        if self.combine not in {"mean", "min"}:
-            raise ValueError(f"selective_input.combine must be mean|min, got {self.combine!r}")
+        if self.combine not in {"mean", "min", "either"}:
+            raise ValueError(f"selective_input.combine must be mean|min|either, got {self.combine!r}")
         if not 0.0 < self.perception_reference_percentile <= 100.0:
             raise ValueError("selective_input.perception_reference_percentile must lie in (0, 100]")
 

@@ -17,7 +17,7 @@ paths:
 selective_input:
   perception_source: visibility
   perception_roles: [object]
-  combine: min
+  combine: either
   # Time-aligned scores sit near 1 (clean cam_high median ~0.95), so a fixed
   # 0.5 masks nothing. Mask a camera when it is an outlier for itself:
   # u_c < median - 3 * 1.4826 * MAD. k = 3 is the usual outlier convention;

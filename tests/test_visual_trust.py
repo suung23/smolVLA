@@ -122,3 +122,44 @@ def test_selective_config_rejects_unknown_options():
         SelectiveInputConfig(perception_source="vlm").validate()
     with pytest.raises(ValueError):
         SelectiveInputConfig(threshold_mode="quantile").validate()
+
+
+def test_either_thresholds_each_term_on_its_own():
+    """A wide-spread term (visibility) must not loosen the other term's threshold."""
+    n_ep, n_fr = 40, 20
+    ep = np.repeat(np.arange(n_ep), n_fr)
+    fr = np.tile(np.arange(n_fr), n_ep)
+    rng = np.random.default_rng(1)
+    clarity = np.clip(rng.normal(0.97, 0.01, ep.size), 0, 1)
+    clarity[ep == 0] = 0.85  # steam: clearly unusual for clarity, still above the spread of visibility
+    vis = np.clip(rng.uniform(0.5, 1.0, ep.size), 0, 1)
+    vis[(ep == 1) & (fr < 5)] = 0.0  # occluder
+    sc = ScoreSidecar(
+        dataset_id="toy", keys=make_keys("toy", ep, fr), episode_index=ep, frame_index=fr,
+        v=np.ones(ep.size), c=np.ones(ep.size), q_perception=np.ones(ep.size),
+        raw={f"q_image_quality__{HIGH}": clarity, f"seg_visibility__object__{HIGH}": vis,
+             f"q_image_quality__{LEFT}": np.clip(rng.normal(0.97, 0.01, ep.size), 0, 1)},
+    )
+    base = dict(gating="trust", perception_source="visibility", perception_roles=["object"],
+                threshold_mode="robust", robust_k=3.0)
+    steam, occl = ep == 0, (ep == 1) & (fr < 5)
+    mn = SelectiveInputConfig(combine="min", **base)
+    keep_min = trust_keep_mask(camera_trust(sc, [HIGH, LEFT], mn), mn)[:, 0]
+    assert keep_min[steam].all()  # the min's threshold sits inside the visibility spread
+    ei = SelectiveInputConfig(combine="either", **base)
+    trust = camera_trust(sc, [HIGH, LEFT], ei)
+    assert set(trust.terms) == {"image_quality", "perception"}
+    keep = trust_keep_mask(trust, ei)[:, 0]
+    assert (~keep[steam]).all() and (~keep[occl]).all()
+    assert keep[~(steam | occl)].mean() > 0.97
+
+
+def test_robust_threshold_survives_ties_at_the_clip():
+    from svdt.weighting.selective import CameraTrust, camera_thresholds
+
+    rng = np.random.default_rng(2)
+    u = np.ones((1000, 1))
+    u[:400, 0] = np.clip(rng.normal(0.9, 0.03, 400), 0, 1)  # 60% clipped at 1 -> MAD = 0
+    th = camera_thresholds(CameraTrust(cameras=[HIGH], u=u),
+                           SelectiveInputConfig(gating="trust", threshold_mode="robust"))
+    assert 0.5 < th[0] < 0.9

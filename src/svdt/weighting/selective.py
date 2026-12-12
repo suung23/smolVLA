@@ -161,6 +161,9 @@ class CameraTrust:
     cameras: list[str]
     u: np.ndarray  # (N, C) float, NaN = no evidence for that camera
     meta: dict[str, Any] = field(default_factory=dict)
+    #: ``combine: either`` only: each term's (N, C) score, stride-filled like
+    #: ``u``; NaN where the camera has no such term.
+    terms: dict[str, np.ndarray] = field(default_factory=dict)
 
 
 def camera_trust(
@@ -170,6 +173,7 @@ def camera_trust(
     if not cameras:
         raise SelectiveInputError("camera-level selection needs at least one camera")
     columns: list[np.ndarray] = []
+    term_columns: dict[str, list[np.ndarray]] = {"image_quality": [], "perception": []}
     meta: dict[str, Any] = {"per_camera": {}}
     for cam in cameras:
         iq_col = f"q_image_quality__{cam}"
@@ -188,18 +192,25 @@ def camera_trust(
         num = np.zeros(len(sidecar), dtype=np.float64)
         den = np.zeros(len(sidecar), dtype=np.float64)
         lowest = np.full(len(sidecar), np.inf)
-        for arr, beta in (
-            (iq, cfg.beta_image_quality),
-            (perc, cfg.beta_perception),
+        for name, arr, beta in (
+            ("image_quality", iq, cfg.beta_image_quality),
+            ("perception", perc, cfg.beta_perception),
         ):
             if arr is None or beta <= 0:
+                if cfg.combine == "either":
+                    term_columns[name].append(np.full(len(sidecar), np.nan))
                 continue
             a = np.asarray(arr, dtype=np.float64)
+            if cfg.combine == "either":
+                t = np.where(np.isfinite(a), np.clip(a, 0.0, 1.0), np.nan)
+                term_columns[name].append(
+                    fill_nearest_within_episode(t, sidecar.episode_index, sidecar.frame_index)[0]
+                )
             ok = np.isfinite(a)
             num += np.where(ok, beta * np.clip(a, 0.0, 1.0), 0.0)
             den += np.where(ok, beta, 0.0)
             lowest = np.where(ok, np.minimum(lowest, np.clip(a, 0.0, 1.0)), lowest)
-        if cfg.combine == "min":
+        if cfg.combine in {"min", "either"}:
             u = np.where(np.isfinite(lowest), lowest, np.nan)
         else:
             u = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
@@ -213,27 +224,44 @@ def camera_trust(
             "mean_u": round(float(np.nanmean(u)), 6) if np.isfinite(u).any() else None,
         }
     meta["formula"] = (
-        "u_c = min(q_iq_c, q_perc_c)" if cfg.combine == "min"
+        "mask if any of q_iq_c, q_perc_c < its own threshold; u_c = min" if cfg.combine == "either"
+        else "u_c = min(q_iq_c, q_perc_c)" if cfg.combine == "min"
         else "u_c = (b_iq*q_iq_c + b_p*q_perc_c) / (b_iq + b_p)"
     ) + ", missing terms dropped"
     meta["perception_source"] = cfg.perception_source
     meta["beta_image_quality"] = cfg.beta_image_quality
     meta["beta_perception"] = cfg.beta_perception
-    return CameraTrust(cameras=list(cameras), u=np.stack(columns, axis=1), meta=meta)
+    terms = (
+        {k: np.stack(v, axis=1) for k, v in term_columns.items()} if cfg.combine == "either" else {}
+    )
+    return CameraTrust(cameras=list(cameras), u=np.stack(columns, axis=1), meta=meta, terms=terms)
 
 
-def camera_thresholds(trust: CameraTrust, cfg: SelectiveInputConfig) -> np.ndarray:
-    """Per-camera masking threshold: ``cfg.threshold`` or median - k * MAD."""
+def camera_thresholds(
+    trust: CameraTrust, cfg: SelectiveInputConfig, values: np.ndarray | None = None
+) -> np.ndarray:
+    """Per-camera masking threshold: ``cfg.threshold`` or median - k * MAD.
+
+    ``values`` defaults to ``trust.u``; pass one of ``trust.terms`` to get that
+    term's thresholds.
+    """
+    u = trust.u if values is None else values
     if cfg.threshold_mode != "robust":
-        return np.full(trust.u.shape[1], float(cfg.threshold))
-    out = np.full(trust.u.shape[1], -np.inf)
-    for i in range(trust.u.shape[1]):
-        col = trust.u[:, i]
+        return np.full(u.shape[1], float(cfg.threshold))
+    out = np.full(u.shape[1], -np.inf)
+    for i in range(u.shape[1]):
+        col = u[:, i]
         col = col[np.isfinite(col)]
         if col.size:
             med = float(np.median(col))
-            mad = 1.4826 * float(np.median(np.abs(col - med)))
-            out[i] = med - cfg.robust_k * mad
+            dev = np.abs(col - med)
+            mad = float(np.median(dev))
+            if mad == 0.0 and (dev > 0).any():
+                # More than half the values tie at the median (a score clipped
+                # at 1, e.g. visibility): take the spread of the untied ones,
+                # instead of a zero scale that would mask everything below 1.
+                mad = float(np.median(dev[dev > 0]))
+            out[i] = med - cfg.robust_k * 1.4826 * mad
     return out
 
 
@@ -244,7 +272,12 @@ def trust_keep_mask(trust: CameraTrust, cfg: SelectiveInputConfig) -> np.ndarray
     reason to distrust, never views it simply could not score.
     """
     u = trust.u
-    keep = ~(np.isfinite(u) & (u < camera_thresholds(trust, cfg)[None, :]))
+    if trust.terms:
+        keep = np.ones(u.shape, dtype=bool)
+        for t in trust.terms.values():
+            keep &= ~(np.isfinite(t) & (t < camera_thresholds(trust, cfg, t)[None, :]))
+    else:
+        keep = ~(np.isfinite(u) & (u < camera_thresholds(trust, cfg)[None, :]))
     if cfg.keep_at_least_one and u.shape[1] > 0:
         blind = ~keep.any(axis=1)
         if blind.any():
@@ -440,6 +473,17 @@ class CameraGate:
                     for cam, th in zip(self.cameras, camera_thresholds(self.trust, self.cfg))
                 }
                 if self.trust is not None and self.cfg.gating == "trust"
+                else None
+            ),
+            "term_thresholds": (
+                {
+                    name: {
+                        cam: (round(float(th), 6) if np.isfinite(th) else None)
+                        for cam, th in zip(self.cameras, camera_thresholds(self.trust, self.cfg, t))
+                    }
+                    for name, t in self.trust.terms.items()
+                }
+                if self.trust is not None and self.trust.terms and self.cfg.gating == "trust"
                 else None
             ),
             "target_drop_rate": self.drop_rate,
