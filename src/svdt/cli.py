@@ -580,6 +580,78 @@ def cmd_score(args: argparse.Namespace) -> int:
         source.close()
 
 
+def cmd_visual_trust(args: argparse.Namespace) -> int:
+    """Time-aligned clarity and pot visibility -> a new sidecar (see scoring.visual_trust)."""
+    from .scoring.sidecar import ScoreSidecar, load_sidecar, save_sidecar
+    from .scoring.visual_trust import apply_visual_trust
+
+    cfg = _load(args)
+    dataset_id = cfg.dataset.name
+    sidecar = load_sidecar(cfg.paths.sidecar_root, args.sidecar_id or dataset_id)
+    visibility = None
+    if args.visibility_id:
+        # The SAM run may be sharded over GPUs by episode: stack the shards.
+        shards = [load_sidecar(cfg.paths.sidecar_root, i) for i in args.visibility_id]
+        cols = sorted({k for s in shards for k in s.raw if k.startswith("seg_visible__")})
+        visibility = ScoreSidecar(
+            dataset_id="+".join(args.visibility_id),
+            keys=np.concatenate([s.keys for s in shards]),
+            episode_index=np.concatenate([s.episode_index for s in shards]),
+            frame_index=np.concatenate([s.frame_index for s in shards]),
+            raw={
+                k: np.concatenate(
+                    [np.asarray(s.raw.get(k, np.full(len(s), np.nan)), dtype=np.float32) for s in shards]
+                )
+                for k in cols
+            },
+            meta={"fingerprint": fingerprint([s.meta.get("fingerprint") for s in shards])},
+        )
+    vis_cfg = cfg.visibility
+    lambdas = {
+        "q_object": vis_cfg.lambda_object,
+        "q_gripper": vis_cfg.lambda_gripper,
+        "q_segmentation": vis_cfg.lambda_segmentation,
+        "q_image_quality": vis_cfg.lambda_image_quality,
+    }
+    out = apply_visual_trust(
+        sidecar,
+        [c.key for c in cfg.dataset.cameras],
+        lambdas=lambdas,
+        visibility=visibility,
+        perception_camera=args.perception_camera,
+        bin_frames=args.bin_frames,
+        dataset_id=dataset_id,
+    )
+    out.meta["visual_trust"]["source_sidecar"] = {
+        "root": str(cfg.paths.sidecar_root),
+        "id": args.sidecar_id or dataset_id,
+        "visibility_id": args.visibility_id,
+        "fingerprint": sidecar.meta.get("fingerprint"),
+    }
+    fp = fingerprint(
+        {
+            "source": sidecar.meta.get("fingerprint"),
+            "visibility": visibility.meta.get("fingerprint") if visibility is not None else None,
+            "bin_frames": args.bin_frames,
+            "perception_camera": args.perception_camera,
+            "lambdas": lambdas,
+        }
+    )
+    out.meta["fingerprint"] = fp
+    npz, js = save_sidecar(out, args.out_root, input_fingerprint=fp)
+    _emit(
+        {
+            "kind": "visual_trust",
+            "sidecar": str(npz),
+            "meta": out.meta["visual_trust"],
+            "distributions": {
+                n: out.distribution(n) for n in ("v", "q_perception") if out.distribution(n)
+            },
+        }
+    )
+    return 0
+
+
 def cmd_weights(args: argparse.Namespace) -> int:
     from .scoring.sidecar import load_sidecar
     from .weighting.weights import compute_weights, v_model_score_terms, weight_report
@@ -1497,6 +1569,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--synthetic-episodes", type=int, default=4)
     p.add_argument("--synthetic-length", type=int, default=24)
     p.set_defaults(func=cmd_score)
+
+    p = sub.add_parser(
+        "visual-trust",
+        help="time-aligned clarity + pot visibility from raw sidecar columns -> new sidecar",
+    )
+    _add_config_args(p)
+    p.add_argument("--sidecar-id", help="input sidecar (default dataset.name)")
+    p.add_argument("--visibility-id", nargs="+",
+                   help="sidecar(s) with seg_visible__object__<camera> (SAM run, shards allowed)")
+    p.add_argument("--perception-camera", default="observation.images.cam_high",
+                   help="camera whose visibility becomes q_perception")
+    p.add_argument("--bin-frames", type=int, default=50, help="time-bin width for the cross-episode median")
+    p.add_argument("--out-root", required=True, help="sidecar root for the result (keeps dataset.name)")
+    p.set_defaults(func=cmd_visual_trust)
 
     p = sub.add_parser("weights", help="derive w_t and report its distribution")
     _add_config_args(p)

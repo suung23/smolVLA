@@ -109,6 +109,22 @@ def _perception_for_camera(
     """Best normalised detector confidence over ``cfg.perception_roles``."""
     per_role: list[np.ndarray] = []
     used: list[str] = []
+    if cfg.perception_source == "visibility":
+        for role in cfg.perception_roles:
+            col = f"seg_visibility__{role}__{camera}"
+            if col in sidecar.raw:
+                per_role.append(np.clip(np.asarray(sidecar.raw[col], dtype=np.float64), 0.0, 1.0))
+                used.append(col)
+        if not per_role:
+            return None, used
+        stack = np.stack(per_role, axis=0)
+        with np.errstate(invalid="ignore"):
+            best = np.where(
+                np.isfinite(stack).any(axis=0),
+                np.nanmax(np.where(np.isfinite(stack), stack, -np.inf), axis=0),
+                np.nan,
+            )
+        return best, used
     for role in cfg.perception_roles:
         col = f"seg_confidence__{role}__{camera}"
         if col not in sidecar.raw:
@@ -171,6 +187,7 @@ def camera_trust(
             )
         num = np.zeros(len(sidecar), dtype=np.float64)
         den = np.zeros(len(sidecar), dtype=np.float64)
+        lowest = np.full(len(sidecar), np.inf)
         for arr, beta in (
             (iq, cfg.beta_image_quality),
             (perc, cfg.beta_perception),
@@ -181,7 +198,11 @@ def camera_trust(
             ok = np.isfinite(a)
             num += np.where(ok, beta * np.clip(a, 0.0, 1.0), 0.0)
             den += np.where(ok, beta, 0.0)
-        u = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
+            lowest = np.where(ok, np.minimum(lowest, np.clip(a, 0.0, 1.0)), lowest)
+        if cfg.combine == "min":
+            u = np.where(np.isfinite(lowest), lowest, np.nan)
+        else:
+            u = np.where(den > 0, num / np.maximum(den, 1e-12), np.nan)
         u, filled = fill_nearest_within_episode(u, sidecar.episode_index, sidecar.frame_index)
         columns.append(u)
         meta["per_camera"][cam] = {
@@ -191,10 +212,29 @@ def camera_trust(
             "n_no_evidence": int((~np.isfinite(u)).sum()),
             "mean_u": round(float(np.nanmean(u)), 6) if np.isfinite(u).any() else None,
         }
-    meta["formula"] = "u_c = (b_iq*q_iq_c + b_p*q_perc_c) / (b_iq + b_p), missing terms renormalised"
+    meta["formula"] = (
+        "u_c = min(q_iq_c, q_perc_c)" if cfg.combine == "min"
+        else "u_c = (b_iq*q_iq_c + b_p*q_perc_c) / (b_iq + b_p)"
+    ) + ", missing terms dropped"
+    meta["perception_source"] = cfg.perception_source
     meta["beta_image_quality"] = cfg.beta_image_quality
     meta["beta_perception"] = cfg.beta_perception
     return CameraTrust(cameras=list(cameras), u=np.stack(columns, axis=1), meta=meta)
+
+
+def camera_thresholds(trust: CameraTrust, cfg: SelectiveInputConfig) -> np.ndarray:
+    """Per-camera masking threshold: ``cfg.threshold`` or median - k * MAD."""
+    if cfg.threshold_mode != "robust":
+        return np.full(trust.u.shape[1], float(cfg.threshold))
+    out = np.full(trust.u.shape[1], -np.inf)
+    for i in range(trust.u.shape[1]):
+        col = trust.u[:, i]
+        col = col[np.isfinite(col)]
+        if col.size:
+            med = float(np.median(col))
+            mad = 1.4826 * float(np.median(np.abs(col - med)))
+            out[i] = med - cfg.robust_k * mad
+    return out
 
 
 def trust_keep_mask(trust: CameraTrust, cfg: SelectiveInputConfig) -> np.ndarray:
@@ -204,7 +244,7 @@ def trust_keep_mask(trust: CameraTrust, cfg: SelectiveInputConfig) -> np.ndarray
     reason to distrust, never views it simply could not score.
     """
     u = trust.u
-    keep = ~(np.isfinite(u) & (u < cfg.threshold))
+    keep = ~(np.isfinite(u) & (u < camera_thresholds(trust, cfg)[None, :]))
     if cfg.keep_at_least_one and u.shape[1] > 0:
         blind = ~keep.any(axis=1)
         if blind.any():
@@ -393,6 +433,15 @@ class CameraGate:
             "gating": self.cfg.gating,
             "cameras": self.cameras,
             "threshold": self.cfg.threshold if self.cfg.gating == "trust" else None,
+            "threshold_mode": self.cfg.threshold_mode,
+            "camera_thresholds": (
+                {
+                    cam: round(float(th), 6)
+                    for cam, th in zip(self.cameras, camera_thresholds(self.trust, self.cfg))
+                }
+                if self.trust is not None and self.cfg.gating == "trust"
+                else None
+            ),
             "target_drop_rate": self.drop_rate,
             "observed_drop_rate": {
                 cam: round(float(self._masked[j] / max(self._seen, 1)), 6)

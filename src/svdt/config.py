@@ -571,7 +571,24 @@ class SelectiveInputConfig:
     perception_roles: list[str] = field(default_factory=lambda: ["object", "gripper"])
     #: q_perc_c = clip(score / P<pct>(score of that camera over the sidecar), 0, 1).
     perception_reference_percentile: float = 90.0
+    #: Where q_perc_c comes from. ``detector``: the box score
+    #: ``seg_confidence__<role>__<camera>`` (normalised as above). ``visibility``:
+    #: the time-aligned pot visible fraction ``seg_visibility__<role>__<camera>``
+    #: written by ``svdt visual-trust`` (already in [0, 1]).
+    perception_source: str = "detector"
+    #: How q_iq_c and q_perc_c become u_c. ``mean``: beta-weighted mean.
+    #: ``min``: the weaker of the two, so a camera is distrusted when *either*
+    #: its image is degraded (steam) *or* its target is hidden (occluder);
+    #: a mean lets the unaffected term hide the affected one.
+    combine: str = "mean"
     threshold: float = 0.5
+    #: ``absolute``: mask when u_c < threshold. ``robust``: mask when u_c falls
+    #: below that camera's median - robust_k * 1.4826 * MAD over the sidecar,
+    #: i.e. when the camera is unusually untrustworthy *for itself*. The
+    #: time-aligned scores sit close to 1 with a narrow spread, where a fixed
+    #: 0.5 would mask nothing.
+    threshold_mode: str = "absolute"
+    robust_k: float = 3.0
     #: Never mask every camera of a transition: the best one is always kept.
     keep_at_least_one: bool = True
     #: ``random`` gating only. ``None`` -> match the trust gate's per-camera rate.
@@ -598,6 +615,16 @@ class SelectiveInputConfig:
             raise ValueError("selective_input.random_drop_rate must lie in [0, 1)")
         if self.fill not in {"zero", "gray"}:
             raise ValueError(f"selective_input.fill must be zero|gray, got {self.fill!r}")
+        if self.perception_source not in {"detector", "visibility"}:
+            raise ValueError(
+                f"selective_input.perception_source must be detector|visibility, got {self.perception_source!r}"
+            )
+        if self.threshold_mode not in {"absolute", "robust"}:
+            raise ValueError(f"selective_input.threshold_mode must be absolute|robust, got {self.threshold_mode!r}")
+        if self.robust_k <= 0:
+            raise ValueError("selective_input.robust_k must be positive")
+        if self.combine not in {"mean", "min"}:
+            raise ValueError(f"selective_input.combine must be mean|min, got {self.combine!r}")
         if not 0.0 < self.perception_reference_percentile <= 100.0:
             raise ValueError("selective_input.perception_reference_percentile must lie in (0, 100]")
 

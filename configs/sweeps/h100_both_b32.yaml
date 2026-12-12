@@ -1,4 +1,4 @@
-# H100 main comparison (2026-12-12): train_both x 5 methods x 3 seeds = 15 runs,
+# H100 main comparison (2026-12-12): train_both x methods x 3 seeds,
 # ACT, batch 32, 20k steps. The earlier e2 uniform runs used batch 8, so uniform
 # is retrained here under the same settings as the other methods.
 # Needs the train_both score sidecar (svdt score --stride 5, confidence-score)
@@ -20,6 +20,12 @@ conditions:
 methods:
   uniform: {configs: [configs/weighting/uniform.yaml], overrides: [selective_input.gating=off]}
   combined: {configs: [configs/weighting/combined.yaml], overrides: [selective_input.gating=off]}
-  combined_three_way: {configs: [configs/weighting/combined.yaml], overrides: [weighting.method=combined_three_way, selective_input.gating=off]}
   factorized: {configs: [configs/weighting/factorized.yaml], overrides: [selective_input.gating=off]}
-  selective: {configs: [configs/weighting/selective.yaml]}
+  # From here on: time-aligned visual scores (configs/visibility/v1_visual_trust.yaml,
+  # sidecar outputs/sidecars_vt). The absolute v / q_perception / u_c above
+  # did not separate steam or the occluder (E1 on train_both, 2026-12-12), so
+  # combined and factorized are repeated on the new scores as *_vt.
+  combined_vt: {configs: [configs/weighting/combined.yaml, configs/visibility/v1_visual_trust.yaml], overrides: [selective_input.gating=off]}
+  combined_three_way: {configs: [configs/weighting/combined.yaml, configs/visibility/v1_visual_trust.yaml], overrides: [weighting.method=combined_three_way, selective_input.gating=off]}
+  factorized_vt: {configs: [configs/weighting/factorized.yaml, configs/visibility/v1_visual_trust.yaml], overrides: [selective_input.gating=off]}
+  selective: {configs: [configs/weighting/selective.yaml, configs/visibility/v1_visual_trust.yaml]}

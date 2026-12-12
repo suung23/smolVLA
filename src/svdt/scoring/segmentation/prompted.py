@@ -313,6 +313,16 @@ class PromptedSegmentationBackend(SegmentationBackend):
                     )
                     continue
                 mask = np.asarray(hit["mask"]).astype(bool)
+                # Share of the detection box the SAM mask actually covers. The box
+                # spans the whole object even when something stands in front of it;
+                # the mask covers only the visible pixels, so an occluder lowers this
+                # ratio while the detector's box score stays put.
+                visible_fraction = None
+                if hit.get("mask_source") == "sam" and hit.get("box") is not None:
+                    x0, y0, x1, y1 = hit["box"]
+                    inside = mask[max(0, y0) : max(0, y1), max(0, x0) : max(0, x1)]
+                    if inside.size:
+                        visible_fraction = float(inside.mean())
                 if self.single_blob:
                     mask = largest_component(mask, min_area=self.min_area_px)
                 area = float(mask.sum())
@@ -330,6 +340,7 @@ class PromptedSegmentationBackend(SegmentationBackend):
                     extras={
                         "mask_source": hit.get("mask_source", "mask"),
                         "prompt_scores": role_scores,
+                        "visible_fraction": visible_fraction,
                     },
                 )
             out.append(
@@ -480,7 +491,9 @@ class _TransformersZeroShotSegmenter:
         from PIL import Image
 
         roles = list(found)
-        boxes = [[list(found[r]["box"])] for r in roles]
+        # One image, several boxes: SamProcessor wants [image][box][x0, y0, x1, y1].
+        # ([[box_a], [box_b]] reads as two images of one box each.)
+        boxes = [[list(found[r]["box"]) for r in roles]]
         inputs = self.sam_processor(
             Image.fromarray(np.asarray(frame, dtype=np.uint8)),
             input_boxes=boxes,

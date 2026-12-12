@@ -1,0 +1,27 @@
+# Train on the time-aligned visual scores (`svdt visual-trust`) instead of the
+# absolute ones. Layer this after the dataset and weighting configs.
+#
+#   C=configs/dataset/cabinet_v1_train_both.yaml
+#   svdt visual-trust -c $C --visibility-id cabinet_v1_train_both__sam_high_a cabinet_v1_train_both__sam_high_b \
+#       --out-root outputs/sidecars_vt
+#
+# What changes (EXPERIMENTS.md, 2026-12-12 note):
+#   v, q_image_quality__<cam>: sharpness and brightness relative to the
+#       same moment of the other episodes (steam blurs and brightens);
+#   q_perception and the camera gate's perception term: pot visible fraction
+#       (SAM mask / detection box) on cam_high, also time-aligned;
+#   u_c = min(clarity, visibility): either failure distrusts the camera;
+#   masking threshold per camera from its own median and MAD (below).
+paths:
+  sidecar_root: outputs/sidecars_vt
+selective_input:
+  perception_source: visibility
+  perception_roles: [object]
+  combine: min
+  # Time-aligned scores sit near 1 (clean cam_high median ~0.95), so a fixed
+  # 0.5 masks nothing. Mask a camera when it is an outlier for itself:
+  # u_c < median - 3 * 1.4826 * MAD. k = 3 is the usual outlier convention;
+  # note k in {2, 3, 4} was looked at on train_both (cam_high clean / steam
+  # mask rate 0.09 / 0.45 at k = 3, wrists <= 0.05).
+  threshold_mode: robust
+  robust_k: 3.0

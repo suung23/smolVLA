@@ -88,6 +88,10 @@ class EpisodeVisibilityRaw:
     #: Role/camera-specific raw model scores, retaining NaN when absent.
     confidence_by_camera: dict[str, np.ndarray] = field(default_factory=dict)
     evidence_by_camera: dict[str, np.ndarray] = field(default_factory=dict)
+    #: ``<role>__<camera>`` -> (T,) share of the detection box covered by the
+    #: SAM mask (NaN without a SAM-refined detection). Falls when something
+    #: stands in front of the target while the box score does not.
+    visible_by_camera: dict[str, np.ndarray] = field(default_factory=dict)
     #: ``<role>__<camera>__<prompt index>`` -> (T,) best raw score for that
     #: prompt (NaN where the model reported none). Only for backends that
     #: expose per-prompt scores; the index follows ``backend.prompts[role]``.
@@ -167,6 +171,9 @@ def extract_episode_raw(
     cam_ev_batches: dict[str, list[np.ndarray]] = {
         f"{r}__{c}": [] for r in roles for c in camera_keys
     }
+    cam_vis_batches: dict[str, list[np.ndarray]] = {
+        f"{r}__{c}": [] for r in roles for c in camera_keys
+    }
     backend_prompts: dict[str, list[str]] = {
         r: list(p) for r, p in (getattr(backend, "prompts", None) or {}).items() if r in roles
     }
@@ -195,6 +202,7 @@ def extract_episode_raw(
             images = batch.images[cam]
             this_cam_conf = {r: np.full(n, np.nan, dtype=np.float32) for r in roles}
             this_cam_ev = {r: np.zeros(n, dtype=bool) for r in roles}
+            this_cam_vis = {r: np.full(n, np.nan, dtype=np.float32) for r in roles}
             image_area = int(images.shape[1] * images.shape[2])
             raw_iq, prev_gray[cam] = iq.measure_batch(
                 images, batch.frame_index, iq_cfg, previous_gray=prev_gray[cam]
@@ -228,6 +236,9 @@ def extract_episode_raw(
                     if not obs.evidence:
                         continue
                     this_cam_ev[role][i] = True
+                    vis = (obs.extras or {}).get("visible_fraction")
+                    if vis is not None and np.isfinite(vis):
+                        this_cam_vis[role][i] = float(vis)
                     if obs.confidence is not None and np.isfinite(obs.confidence):
                         this_cam_conf[role][i] = float(obs.confidence)
                     any_ev[role][i] = True
@@ -241,6 +252,7 @@ def extract_episode_raw(
                 key = f"{role}__{cam}"
                 cam_conf_batches[key].append(this_cam_conf[role])
                 cam_ev_batches[key].append(this_cam_ev[role])
+                cam_vis_batches[key].append(this_cam_vis[role])
             for key, values in this_prompt_conf.items():
                 prompt_conf_batches[key].append(values)
 
@@ -261,6 +273,9 @@ def extract_episode_raw(
         confidence={r: np.concatenate(conf_batches[r]) for r in roles},
         confidence_by_camera={k: np.concatenate(v) for k, v in cam_conf_batches.items()},
         evidence_by_camera={k: np.concatenate(v) for k, v in cam_ev_batches.items()},
+        visible_by_camera={
+            k: np.concatenate(v) for k, v in cam_vis_batches.items() if v
+        },
         confidence_by_prompt={k: np.concatenate(v) for k, v in prompt_conf_batches.items() if v},
         evidence={r: np.concatenate(ev_batches[r]) for r in roles},
         image_quality={
@@ -492,6 +507,10 @@ class VisibilityScorer:
                 raw_cols.setdefault(f"seg_evidence__{role_camera}", []).append(
                     np.asarray(raw.evidence_by_camera[role_camera], dtype=bool)
                 )
+            for role_camera, values in raw.visible_by_camera.items():
+                raw_cols.setdefault(f"seg_visible__{role_camera}", []).append(
+                    np.asarray(values, dtype=np.float32)
+                )
             for role_camera_prompt, values in raw.confidence_by_prompt.items():
                 raw_cols.setdefault(f"seg_prompt_score__{role_camera_prompt}", []).append(
                     np.asarray(values, dtype=np.float32)
@@ -556,7 +575,12 @@ class VisibilityScorer:
             v=combined.value,
             components={f"q_{k}": v for k, v in components.items()},
             availability={f"avail_{k}": v for k, v in availability.items()},
-            raw={k: np.concatenate(v) for k, v in raw_cols.items()},
+            raw={
+                k: np.concatenate(v)
+                for k, v in raw_cols.items()
+                # visible fraction exists only with SAM refinement: drop all-NaN columns
+                if not (k.startswith("seg_visible__") and not np.isfinite(np.concatenate(v)).any())
+            },
             missing_evidence=missing,
             n_components_used=combined.n_available,
             meta={

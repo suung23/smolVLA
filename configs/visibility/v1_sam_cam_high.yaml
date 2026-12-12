@@ -1,0 +1,30 @@
+# Occlusion evidence for the v1 cabinet data: pot visible fraction on cam_high.
+#
+# The detector's box score does not react to the detergent-bottle occluder
+# (box AUROC ~0.5 on a train_visual dev sample), but the share of the pot box
+# that a SAM mask covers does (0.75 vs the same source frame in train_clean,
+# 0.81 vs clean frames). Visual corruptions are on cam_high only, so only that
+# camera is scored here, into its own sidecar; `svdt visual-trust` merges the
+# column into the condition's main sidecar.
+#
+#   svdt score -c configs/dataset/cabinet_v1_train_both.yaml -c configs/visibility/v1_sam_cam_high.yaml \
+#     --backend local --all-episodes --stride 5 --sidecar-id cabinet_v1_train_both__sam_high
+dataset:
+  cameras:
+    - key: observation.images.cam_high
+      role: scene
+      weight: 1.0
+visibility:
+  segmentation:
+    prompts:
+      # The pot is the object the task manipulates; the door/handle prompts
+      # also matched drawers under the counter (detector check, 2026-12-11).
+      object: ["the pot"]
+      gripper: ["the robot gripper"]
+    params:
+      sam_model: facebook/sam-vit-base
+      # keep weak pot boxes too (as in the dev sample): the visible fraction,
+      # not the box score, is what this sidecar is for
+      box_threshold: 0.05
+confidence:
+  enabled: false
