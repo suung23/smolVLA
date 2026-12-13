@@ -57,7 +57,15 @@ svdt:           데이터 ─▶ ① 평가 ─▶ ② 부분별 판단 ─▶ �
    - 영상 품질 `q_image_quality__<camera>`: `svdt score`가 이미 저장합니다.
    - 카메라별 detector 점수 `seg_confidence__<role>__<camera>`: 깨끗한 참조의 P90으로 정규화합니다.
    - 화질 지표는 선명하고 노출이 정상인 가림체(세제병)를 놓칩니다. 이것을 잡는 것이 인식 confidence이고, C2와 C3가 만나는 지점입니다.
+   - **v1 cabinet에서 쓰는 설정** ([configs/visibility/v1_visual_trust.yaml](configs/visibility/v1_visual_trust.yaml), 2026-12-12)
+     - 절대 점수는 작업 단계에 따라 달라져 오염을 구분하지 못했습니다.
+     - 그래서 `svdt visual-trust`로 바꾼 두 점수를 씁니다.
+       - 화질: 같은 시점의 다른 에피소드 대비 선명도·밝기
+       - 가림: cam_high의 SAM 마스크가 pot box를 덮는 비율
+     - 결과는 [EXPERIMENTS.md](EXPERIMENTS.md) E1에 있습니다.
 2. **선택.** `u_c(t) < threshold`인 카메라만 학습 입력에서 가립니다(`fill: zero`).
+   - v1 설정에서는 고정 threshold 대신 `threshold_mode: robust`, `combine: either`를 씁니다.
+   - 화질과 가림을 각각 그 카메라의 `중앙값 − 3 × MAD`와 비교하고, 하나라도 아래면 가립니다.
    - 가장 신뢰도 높은 카메라는 항상 남깁니다.
    - **행동 supervision은 유지합니다.**
 3. **가중.** 관측 가중치는 **실제로 policy에 들어간 view들의** 신뢰도 평균으로 정합니다. 행동 가중치는 `c_t`로 chunk 단계마다 정합니다.
@@ -258,32 +266,37 @@ configs/
 ## 7. 현재 상태와 한계
 
 **검증된 것**
-- 테스트 222개가 통과합니다(로컬, lerobot·PyAV 없이 13개 건너뜀). H100 서버에서는 lerobot·PyAV가 필요한 테스트까지 235개가 통과했습니다(2026-12-11).
+- 테스트 230개가 통과합니다(로컬, lerobot·PyAV 없이 13개 건너뜀, 2026-12-13). AWS `g6e.12xlarge`에서는 lerobot·PyAV가 필요한 테스트까지 243개가 통과했습니다(2026-12-12).
   - 새 테스트 50개가 다루는 범위: AV1 영상의 PyAV 대체 디코딩, detector 확인(에피소드 선택, 검출 통계, 프롬프트 없는 역할 처리), sweep(plan 전개, GPU 분배, 이어서 실행, 실패 격리)과 집계(crossed bootstrap, McNemar), 깨끗한 쌍 짝짓기와 통제, 평가 리포트의 학습 방법 표기, 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry, oracle·shuffled·small-loss 가중, offline 평가의 오차 집계와 paired 비교
 - v1 데이터 6개 저장소를 모두 받았습니다(학습 조건마다 65편 / 97,175프레임). 정답 복원 결과는 팀 문서의 수치(17,940 / 450 / 15 / 150)와 일치합니다.
 
-**진행 상황 (2026-12-11 11:45 기준, H100 서버)**
+**진행 상황 (2026-12-13 기준)**
 
-| 단계 | 상태 | 결과 / 다음 할 일 |
+| 단계 | 상태 | 결과 |
 |---|---|---|
-| H100 환경 | 완료 | torch 2.7.1 + CUDA 12.6, GPU 합성곱 확인, 테스트 235개 통과. 서버 OpenCV가 AV1을 못 풀어 PyAV로 자동 전환합니다 |
-| P0-3 detector 확인 | **실행 완료, 검토 대기** | overlay 9장: `outputs/h100/detector_check/` (git에는 없음). 아래 "detector 확인에서 본 것" 참고 |
-| `sweep_smoke` (도구 확인) | 통과 | 4/4 run 학습 + 평가 + 집계 정상. 200 step이라 수치는 의미 없음 |
-| E2 `e2_scorefree` (uniform, small_loss × 4조건 × 3 seed) | **실행 중** (GPU 7, 6, 3) | 24개 중 9개 완료, 3개 학습 중. run당 학습 약 2.7시간 + 평가 8분 |
-| P0-4 전체 점수 산출 | 보류 | detector 검토 후 시작. 검출기만 조건당 약 9.7시간으로 추정(작은 표본, 모델 로딩 포함이라 과대 추정일 수 있음) |
-| E2 점수 기반 방법(`factorized`, `selective`, `oracle` 등) | 대기 | 점수 산출 후 `configs/sweeps/e2_priority1.yaml` |
+| E1 점수 타당성 (`train_both`) | 완료 | 기존 영상 점수는 오염을 구분 못 함(작업 단계 교란). 새 점수로 q_perception 세제병 0.78, u_cam_high 수증기 0.78. 행동 신뢰도 c는 noise 0.80 / outlier 0.91 / shift 0.77 |
+| E2 `train_both` 본 비교 (`h100_both_b32`, batch 32, 20k step) | 완료 (6방법 × 3 seed) | 아래 표 |
+| E5/E6 `train_visual` 카메라 선택과 무작위 통제 | AWS 담당 진행 중 | E5의 `selective`는 `train_both`만 끝남 |
+| E2 `e2_scorefree` (batch 8) | 일부 완료 | 아래 "이전 결과" |
 
-E2 중간 결과 (test 10편, offline action MAE, 낮을수록 좋음, seed 3개 × 에피소드 crossed bootstrap 95% CI):
+E2 `train_both` 결과 (test 10편, offline action MAE, 낮을수록 좋음, seed 3개 × 에피소드 crossed bootstrap 95% CI):
 
-| 방법 \ 학습 조건 | both | clean |
+| 방법 | MAE | uniform 대비 (paired) |
 |---|---|---|
-| uniform | 0.0711 [0.0665, 0.0756] | 0.0710 [0.0659, 0.0766] |
-| small_loss | 0.0726 [0.0676, 0.0778] | (학습 중) |
-| small_loss − uniform (paired) | +0.0015 [−0.0004, +0.0035] | |
+| uniform | 0.0708 [0.0661, 0.0750] | |
+| combined | 0.0702 [0.0656, 0.0740] | −0.0006 [−0.0016, +0.0002] |
+| combined_vt | 0.0701 [0.0653, 0.0742] | −0.0007 [−0.0014, +0.0002] |
+| combined_three_way | 0.0703 [0.0656, 0.0744] | **−0.0005 [−0.0009, −0.0000]** |
+| factorized_vt | 0.0701 [0.0657, 0.0737] | −0.0007 [−0.0018, +0.0005] |
+| selective | **0.0689** [0.0645, 0.0726] | −0.0019 [−0.0040, +0.0001] |
 
-- 아직 결론을 내릴 단계는 아닙니다. 다만 `both`(오염 포함)와 `clean`으로 학습한 uniform의 오차가 거의 같습니다. 이 offline 지표가 학습 데이터의 오염에 둔감할 수 있다는 신호입니다. visual·action 조건이 끝나면 다시 봅니다. 차이가 계속 안 보이면 오염 구간 프레임만 따로 보는 지표나 closed-loop(gym-aloha)에 더 무게를 둬야 합니다.
+- 모든 방법이 uniform보다 조금 낮습니다. CI가 0을 포함하지 않는 것은 `combined_three_way`뿐이고, 효과는 0.7%입니다.
+- `selective`의 효과가 가장 큽니다(−2.7%). 하지만 아직 유의하지 않고, 무작위 카메라 가림 통제(E6)가 없어 원인을 단정할 수 없습니다.
+- `selective`와 `factorized_vt`는 AWS(L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다. 세부 내용은 [EXPERIMENTS.md](EXPERIMENTS.md) E2·E5에 있습니다.
 
-**detector 확인에서 본 것** (Grounding DINO tiny, box 마스크, 깨끗한/수증기/가림 에피소드 × 카메라 3대 × 8프레임)
+이전 결과 (`e2_scorefree`, batch 8, 2026-12-11): uniform `both` 0.0711, `clean` 0.0710으로, 오염 포함 데이터로 학습해도 offline 오차가 거의 같았습니다. 위 표의 차이가 작은 것도 이 지표가 학습 데이터 오염에 둔감하다는 뜻일 수 있습니다.
+
+**detector 확인에서 본 것** (Grounding DINO tiny, box 마스크, 깨끗한/수증기/가림 에피소드 × 카메라 3대 × 8프레임; 2026-12-12에 cam_high를 SAM 마스크 가시 비율로 바꿔 해결)
 - cam_high(오염이 들어간 카메라)의 검출률이 수증기·가림 에피소드에서도 1.0이고 confidence도 0.42–0.55로 거의 같습니다. 이대로면 visibility 점수가 오염 프레임을 구분하지 못할 수 있습니다.
 - 가림 에피소드(ep11)에서 병이 pot 앞을 가려도 pot이 box를 통째로 받습니다(0.55). box 마스크는 가려진 부분을 반영하지 못합니다.
 - "the cabinet door"가 조리대 아래 서랍에 잡혀 object 검출률을 높입니다. 수증기 에피소드 첫 프레임에서는 gripper box가 전자레인지에 붙었습니다.
@@ -291,7 +304,10 @@ E2 중간 결과 (test 10편, offline action MAE, 낮을수록 좋음, seed 3개
 
 **알게 된 문제**
 - **E2 run은 30,000 step이 아니라 20,000 step으로 학습되고 있습니다.** sweep은 설정을 `학습 설정 → 조건 설정 → 방법 설정` 순으로 겹칩니다. 그런데 조건 설정(`cabinet_v1_train_*.yaml`)이 `defaults`로 `base.yaml`을 다시 불러와 `cabinet_v1_act.yaml`의 `train.steps: 30000`과 `num_workers: 4`를 `20000`, `2`로 되돌립니다. 바뀌는 값은 이 둘과 sweep이 따로 정하는 값(seed, 출력 폴더)뿐이고 모든 run이 같은 조건이라 방법 간 비교는 공정합니다. 고칠지(30,000으로 맞추고 끝난 run을 다시 학습) 20,000을 E2 설정으로 확정할지는 결정이 필요합니다. 섞이면 안 되므로 그때까지 설정은 바꾸지 않습니다.
-- 학습 속도는 GPU가 아니라 CPU의 AV1 디코딩에 묶여 있습니다(GPU 사용률 0–3%). 영상을 한 번 풀어 캐시하면 몇 배 빨라질 수 있습니다(`/data2` 여유 376 GB). 공용 서버라 `num_workers`를 늘리는 것은 신중해야 합니다.
+- 학습 속도는 GPU가 아니라 CPU의 AV1 디코딩에 묶여 있었습니다.
+  - libdav1d가 파일을 열 때마다 CPU 코어 수만큼 스레드를 만들어, 128코어 H100에서는 오히려 느려졌습니다.
+  - 디코더 스레드를 1로 제한해(`SVDT_AV_DECODER_THREADS`, bcee864) batch 32에서 1 step당 약 0.75초가 0.3초로 줄었습니다.
+  - L40S(`g6e.12xlarge`)에서는 GPU가 한계가 되어 약 0.62초입니다.
 - `.gitignore`의 `data/`가 `src/svdt/data/`까지 막아 `svdt.data` 패키지가 저장소에 빠져 있었습니다. 5070256에서 고쳤습니다.
 
 **아직 GPU에서 안 한 것**: 점수 산출(`svdt score`)과 그 sidecar가 필요한 학습, trust gate, `export-variants`, `rollout`, SmolVLA. AWS `g5.2xlarge`에서 2026-12-10에 확인한 내용은 [docs/aws-gpu.md](docs/aws-gpu.md)에 있습니다.
@@ -303,9 +319,9 @@ E2 중간 결과 (test 10편, offline action MAE, 낮을수록 좋음, seed 3개
 - offline action 오차는 대리 지표입니다. 성공률은 gym-aloha rollout으로만 잽니다.
 
 **다음 작업**
-1. detector overlay 검토 → 설정 확정 → P0-4 점수 산출 → `e2_priority1`, `e2_priority2_3`
-2. E2 학습 step 수 결정(20,000 확정 또는 30,000으로 다시 학습)
-3. 학습 속도: 영상 프레임 캐시
+1. E5/E6 `train_visual`(AWS 담당): `selective`, `selective_gate_only`, `camera_dropout_random`을 a575a09 이후 코드와 같은 k=3으로 돌립니다.
+2. `train_both`에 `camera_dropout_random`을 추가해 `selective`의 이득이 dropout 증강인지 확인합니다.
+3. offline 지표가 둔감한 문제: 오염 구간 프레임만 따로 보는 지표, 또는 closed-loop에 무게를 둡니다.
 4. **LIBERO closed-loop**: 카메라 2대로 C3의 closed-loop 검증. lerobot 0.6.1의 `libero` env를 쓰며 Linux 전용입니다.
 
 GPU 작업은 공용 H100 서버([docs/h100.md](docs/h100.md)) 또는 AWS EC2([docs/aws-gpu.md](docs/aws-gpu.md))에서 돌립니다.

@@ -2,7 +2,7 @@
 
 svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으로 돌리고 판정하는지 정리합니다. 방법과 코드 설명은 [README.md](README.md)에 있습니다.
 
-- 최종 수정: 2026-12-10
+- 최종 수정: 2026-12-13
 - 데이터 확정: 팀 v1 데이터셋 `robotvision-vla/aloha-cabinet-v1-*` (태그 `v3.0`)와 closed-loop용 `lerobot/aloha_sim_*_human`
 - 원칙:
   - 수작업 라벨을 쓰지 않습니다.
@@ -17,9 +17,9 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 | 단계 | 실험 | 질문 | 학습 | 규모 | 상태 |
 |---|---|---|---|---|---|
 | P0 | 준비·검증 | 파이프라인이 실제 데이터와 GPU에서 도는가 | smoke만 | 짧은 run 4–5회 | 진행 중 |
-| P1 | **E1** 점수 타당성, **E4** confidence의 추가 정보 | 점수가 맞는 오염에 반응하는가 | 없음 | 점수 산출 4조건 | 대기 |
-| P2 | **E2** 본 비교 (offline) | 가중 학습이 policy를 좋게 하는가 | ACT | 최대 108 run (우선순위 45) | 대기 |
-| P3 | **E5/E6** 카메라 단위 선택 | 카메라 단위 선택이 샘플 단위보다 나은가 | ACT | 24 run (+ threshold sweep) | 대기 |
+| P1 | **E1** 점수 타당성, **E4** confidence의 추가 정보 | 점수가 맞는 오염에 반응하는가 | 없음 | 점수 산출 4조건 | E1 `train_both` 완료 (2026-12-12) |
+| P2 | **E2** 본 비교 (offline) | 가중 학습이 policy를 좋게 하는가 | ACT | 최대 108 run (우선순위 45) | `train_both` 6방법 × 3 seed 완료 (2026-12-13, batch 32) |
+| P3 | **E5/E6** 카메라 단위 선택 | 카메라 단위 선택이 샘플 단위보다 나은가 | ACT | 24 run (+ threshold sweep) | `train_both` selective 완료. `train_visual`과 E6 통제는 AWS 담당 진행 중 |
 | P4 | **E2-sim, E3** closed loop, 오염 비율 | 성공률도 오르는가, 오염이 많을수록 이득이 커지는가 | ACT + rollout | 36 + 30 run | 대기 |
 | P5 | **E7** 일반화 | SmolVLA와 다른 작업에서도 같은가 | SmolVLA | 핵심 조건만 | 대기 |
 
@@ -150,14 +150,30 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 - 담당이 아닌 오염에서는 0.4–0.6이어야 합니다.
 - 손목 카메라 신뢰도가 영상 오염에 반응하면 안 됩니다. 반응한다면 C3의 전제가 무너진다는 뜻입니다.
 
-**결과 표:** `outputs/eval/eval__cabinet_v1_train_both.json`
+**결과 (2026-12-12, `train_both`, stride 5):** 기존 점수는 `outputs/eval/eval__cabinet_v1_train_both__abs.json`, 새 점수(아래)는 `eval__cabinet_v1_train_both__vt.json` (H100 서버).
 
-| 신호 \ 오염 | steam | object | noise | outlier | shift |
+| 신호 \ 오염 | steam | object (세제병) | noise | outlier | shift |
 |---|---|---|---|---|---|
-| v | | | | | |
-| q_perception | | | | | |
-| c | | | | | |
-| u_cam_high | | | | | |
+| v (기존) | 0.50 | 0.38 | | | |
+| v (새 점수) | 0.51 | 0.39 | 0.45 | 0.45 | 0.49 |
+| q_perception (기존, detector box) | 0.50 | 0.40 | | | |
+| q_perception (새 점수, SAM 가시 비율) | 0.57 | **0.78** | 0.56 | 0.65 | 0.64 |
+| c | 0.66 | 0.63 | **0.80** | **0.91** | **0.77** |
+| u_cam_high (기존) | 0.59 | 0.16 | | | |
+| u_cam_high (새 점수, min) | **0.78** | 0.69 | | | |
+| u_left_wrist / u_right_wrist (새 점수) | 0.50 / 0.52 | 0.39 / 0.46 | | | |
+
+빈칸은 따로 계산하지 않은 값입니다. `train_both`는 한 에피소드에 영상과 행동 오염이 겹칠 수 있어, 담당이 아닌 칸의 값(예: c의 steam 0.66)은 그 겹침의 영향을 받습니다.
+
+**기존 점수에서 발견한 것**
+- **작업 단계 교란.** cam_high의 절대 화질은 작업 단계에 따라 달라집니다. 세제병 가림 구간은 집는 단계에 몰려 있어, u_cam_high가 가림에서 0.16(반대 방향)이 나왔습니다. `train_clean`의 같은 원본 프레임과 짝지어 비교하면 화질 차이가 없었습니다.
+- **detector box는 가림체를 못 봅니다.** pot 앞에 병이 있어도 box를 통째로 받습니다(0.48).
+- **stride 버그 (d0a95c6에서 수정).** `--stride 5` sidecar에서 점수를 안 매긴 프레임(4/5)의 카메라 신뢰도가 0으로 계산되어, trust gate가 깨끗한 손목 카메라를 약 80% 가리고 있었습니다.
+
+**새 점수 (`svdt visual-trust`, ade0223)**
+- 화질: 선명도(Laplacian 분산)와 밝기를 다른 에피소드의 같은 시점(50프레임 구간) 중앙값으로 나눕니다. 라벨 없이 작업 단계 교란을 없앱니다.
+- 가림: cam_high에서 SAM 마스크가 Grounding DINO pot box를 덮는 비율입니다(`configs/visibility/v1_sam_cam_high.yaml`). H100 1장당 약 0.9초입니다.
+- 판정: q_perception이 세제병 0.78, u_cam_high가 steam 0.78로 기준(0.75)을 넘었습니다. 손목 카메라는 영상 오염에 반응하지 않습니다(C3 전제 유지). v는 여전히 0.5 근처입니다. 세 카메라를 합친 점수라 cam_high만의 변화가 희석됩니다.
 
 ### E4. confidence가 품질과 다른 정보를 주는가 (P1 + P2, C2)
 
@@ -223,6 +239,27 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 | shuffled | | | | |
 | small_loss | | | | |
 
+**결과 (2026-12-13, `configs/sweeps/h100_both_b32.yaml`):** `train_both`, ACT, **batch 32, 20k step**, seed 3개, test 10편. 집계는 H100 서버의 `outputs/sweeps/h100_both_b32/aggregate_test.md`입니다.
+
+| 방법 | test action MAE [95% CI] | uniform 대비 (paired) | 학습 서버 |
+|---|---|---|---|
+| uniform | 0.0708 [0.0661, 0.0750] | | H100 |
+| combined (기존 점수) | 0.0702 [0.0656, 0.0740] | −0.0006 [−0.0016, +0.0002] | H100 |
+| combined_vt (새 점수) | 0.0701 [0.0653, 0.0742] | −0.0007 [−0.0014, +0.0002] | H100 |
+| combined_three_way (새 점수) | 0.0703 [0.0656, 0.0744] | −0.0005 [−0.0009, −0.0000] * | H100 |
+| factorized_vt (새 점수) | 0.0701 [0.0657, 0.0737] | −0.0007 [−0.0018, +0.0005] | AWS |
+| selective (새 점수) | **0.0689** [0.0645, 0.0726] | −0.0019 [−0.0040, +0.0001] | AWS |
+
+(* CI가 0을 포함하지 않음)
+
+- 위 표의 기존 E2 계획(batch 8)과 설정이 다릅니다. 이 표의 run끼리만 비교합니다. uniform도 같은 설정으로 다시 학습했습니다.
+- 이 기준으로 uniform보다 좋다고 말할 수 있는 것은 `combined_three_way` 하나이고, 효과는 0.7%로 작습니다.
+- `selective`가 가장 낮습니다(−2.7%). 하지만 CI가 0에 걸쳐 있어 아직 유의하지 않습니다.
+- `combined_vt`가 `combined`와 거의 같은 것은 E1에서 v가 바뀌지 않은 것과 맞습니다.
+- 기존 점수 `factorized`는 영상 신호가 작동하지 않아 취소하고 `factorized_vt`로 대신했습니다.
+- **혼입 요인:** `selective`와 `factorized_vt`는 시간 사정으로 AWS(`g6e.12xlarge`, L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다. 같은 설정과 seed지만 하드웨어와 torch 버전이 다릅니다.
+- 학습 중 H100의 영상 디코딩이 CPU 스레드 과다로 느려져, 2026-12-12 오후부터 PyAV 디코더 스레드를 1로 제한했습니다(bcee864). 학습 결과에는 영향이 없고 속도만 바뀝니다.
+
 평가 명령은 `svdt policy-eval -c <학습 설정> <run>/final --split test`입니다. 두 방법의 비교는 `svdt compare A.json B.json`(에피소드 단위 paired bootstrap)으로 합니다.
 
 ### E5. 카메라 단위 선택 (P3, C3)
@@ -244,6 +281,17 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 - `cam_high`는 오염 비율(train_visual 기준 약 20%) 근처여야 합니다.
 - 손목 카메라는 0에 가까워야 합니다.
 - 다르다면 E1의 `u_c` 문제로 돌아갑니다.
+
+**`train_both` 실행 기록 (2026-12-12, E2 표의 `selective`):**
+- 고정 threshold 대신 카메라별 robust 기준을 썼습니다(`configs/visibility/v1_visual_trust.yaml`). 새 점수는 1 근처에 몰려 있어 0.5 같은 고정값은 아무것도 가리지 못합니다.
+  - 화질과 가림을 각각 `중앙값 − 3 × 1.4826 × MAD`와 비교해, 하나라도 아래면 그 카메라를 가립니다(`combine: either`, a575a09).
+  - 처음 시도한 `min`(둘 중 작은 값에 한 기준)은 가림 점수의 넓은 분포 때문에 기준이 0.60까지 내려가, 수증기 구간을 5%밖에 못 가렸습니다.
+  - 가림 점수는 깨끗한 프레임의 56%가 정확히 1이라 MAD가 0이 됩니다. 이때는 1이 아닌 값들로 MAD를 계산합니다.
+  - **k=3은 `train_both`의 분포를 보고 정했습니다**(k ∈ {2, 3, 4} 확인). validation에서 고르는 규칙과 다르므로, 다른 조건에도 같은 k=3을 씁니다.
+- 기준값: cam_high 화질 0.846, 가림 0.551; 손목 화질 0.709 / 0.743.
+- 실제 masking 비율: cam_high 16.2%, 손목 2.8% / 4.9%.
+- cam_high masking 비율(깨끗한 / 수증기 / 세제병): 0.10 / 0.45 / 0.09. 세제병 가림은 거의 가리지 못합니다. 가시 비율 신호 자체가 깨끗한 프레임 8%를 가리는 기준에서 가림 프레임 31%만 잡는 수준입니다.
+- E6 통제(`camera_dropout_random`)가 아직 없어, `selective`의 이득이 신뢰도로 고른 효과인지 단순 dropout 증강인지 구분할 수 없습니다.
 
 **판정:**
 - selective가 factorized보다 좋아야 합니다(C3의 핵심 주장).
