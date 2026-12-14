@@ -312,9 +312,19 @@ selective_gate_only와 camera_dropout_random은 카메라별 masking 비율이 �
 
 (* paired crossed bootstrap 95% CI가 0을 포함하지 않음.)
 
-**validation 재현 (2026-12-14):** `train_both`의 같은 run을 validation 10편으로 다시 평가했습니다. 무작위 차단 0.0638, `selective` 0.0661로, 차이 −0.0023 [−0.0034, −0.0012] *입니다. test(−0.0023 [−0.0037, −0.0006] *)와 같은 크기입니다. 대상은 AWS에서 학습한 run 9개(`selective`, `factorized_vt`, `camera_dropout_random`)이고, uniform 등 H100 run은 평가하지 않았습니다. `train_visual`의 validation seed별 자료는 팀원에게 요청했습니다. 자료: [docs/results/train_both_validation](docs/results/train_both_validation/README.md)
+**validation 재현 (2026-12-14):** 같은 run을 test와 따로 떼어 둔 validation 10편으로 다시 평가했습니다. 설정은 test와 같습니다(stride 5, chunk 3,000개).
 
-**판정: 두 학습 조건에서 무작위 차단의 평균 오차가 가장 낮았습니다.** `train_visual`에서 무작위 차단은 `selective_gate_only`보다 오차가 낮았고, `selective` 대비 차이의 신뢰구간은 0을 포함했습니다. 같은 차단율에서 신뢰도로 차단할 프레임을 골랐을 때의 추가 이득은 이 오프라인 평가에서 확인되지 않았습니다.
+| 데이터 | uniform | selective_gate_only | selective | camera_dropout_random | random − selective | random − uniform |
+|---|---|---|---|---|---|---|
+| `train_both` | 0.0675 | (안 돌림) | 0.0661 | **0.0638** | −0.0023 [−0.0034, −0.0012] * | −0.0038 [−0.0048, −0.0028] * |
+| `train_visual` | 0.0668 | 0.0657 | 0.0656 | **0.0634** | −0.0022 [−0.0034, −0.0010] * | −0.0034 [−0.0046, −0.0023] * |
+
+- 두 학습 데이터 모두 validation에서 무작위 차단이 `selective`보다 유의하게 낮습니다. `train_visual`의 이 차이는 test에서는 0을 포함했지만(−0.0014 [−0.0025, +0.0001]) validation에서는 유의합니다.
+- `train_both`의 `selective` − uniform은 validation에서 −0.0014 [−0.0026, −0.0003] *로 유의합니다(test −0.0019 [−0.0040, +0.0001]).
+- `train_both`의 uniform validation은 H100에서, 나머지는 AWS에서 평가했습니다. uniform은 H100(torch 2.7.1), 나머지는 L40S(torch 2.11)에서 학습한 run입니다.
+- 자료: [docs/results/train_both_validation](docs/results/train_both_validation/README.md), [docs/results/train_visual](docs/results/train_visual/README.md)
+
+**판정: 두 학습 조건에서 무작위 차단의 평균 오차가 가장 낮았습니다.** `train_visual`에서 무작위 차단은 `selective_gate_only`보다 오차가 낮았고, `selective` 대비 차이의 신뢰구간은 test에서는 0을 포함했지만 validation에서는 0을 포함하지 않았습니다. 같은 차단율에서 신뢰도로 차단할 프레임을 골랐을 때의 추가 이득은 이 오프라인 평가에서 확인되지 않았습니다.
 
 가능한 이유 (검증 안 됨):
 - 신뢰도 gate는 cam_high의 같은 프레임을 매 epoch 항상 가립니다. 무작위 차단은 모든 프레임에서 가끔 가려, 손목 카메라에 의존하는 법을 더 고르게 배울 수 있습니다.

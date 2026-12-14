@@ -77,6 +77,36 @@
           "1001": 0.067161,
           "1002": 0.066127
         }
+      },
+      "uniform": {
+        "mean_mae": 0.067549,
+        "ci95": [
+          0.063636,
+          0.071594
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.067,
+          "1001": 0.068525,
+          "1002": 0.067123
+        },
+        "vs_baseline": {
+          "baseline": "selective",
+          "mean_difference": 0.00144,
+          "ci95": [
+            0.000253,
+            0.002564
+          ],
+          "better_than_baseline": false,
+          "worse_than_baseline": true,
+          "paired_seeds": [
+            1000,
+            1001,
+            1002
+          ],
+          "n_episodes": 10
+        }
       }
     }
   },
