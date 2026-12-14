@@ -308,11 +308,11 @@ selective_gate_only와 camera_dropout_random은 카메라별 masking 비율이 �
 | 데이터 | uniform | selective_gate_only | selective | camera_dropout_random | random − 신뢰도 기반 |
 |---|---|---|---|---|---|
 | `train_both` (H100 담당) | 0.0708 | (안 돌림) | 0.0689 | **0.0666** | selective 대비 −0.0023 [−0.0037, −0.0006] * |
-| `train_visual` (AWS 담당, 팀원 보고) | 0.0698 | 0.0685 | 0.0683 | **0.0669** | gate_only 대비 −0.0017 |
+| [`train_visual` (AWS L40S)](docs/results/train_visual/README.md) | 0.0698 | 0.0685 | 0.0683 | **0.0669** | gate_only 대비 −0.0017 [−0.0027, −0.0005] * |
 
-(* paired crossed bootstrap 95% CI가 0을 포함하지 않음. `train_visual`의 CI는 팀원 자료를 받으면 채웁니다.)
+(* paired crossed bootstrap 95% CI가 0을 포함하지 않음.)
 
-**판정: 두 데이터 모두 무작위 차단이 신뢰도 기반 차단보다 낮은 오차를 냈습니다.** 같은 카메라별 비율로 가렸을 때 "어떤 프레임을 가렸나"는 이득을 만들지 못했습니다. `selective`가 uniform보다 낮은 것은 카메라 dropout 정규화로 설명됩니다. E5의 C3 핵심 주장(신뢰도로 고른 차단)은 이 offline 지표에서 지지되지 않습니다.
+**판정: 두 학습 조건에서 무작위 차단의 평균 오차가 가장 낮았습니다.** `train_visual`에서 무작위 차단은 `selective_gate_only`보다 오차가 낮았고, `selective` 대비 차이의 신뢰구간은 0을 포함했습니다. 같은 차단율에서 신뢰도로 차단할 프레임을 골랐을 때의 추가 이득은 이 오프라인 평가에서 확인되지 않았습니다.
 
 가능한 이유 (검증 안 됨):
 - 신뢰도 gate는 cam_high의 같은 프레임을 매 epoch 항상 가립니다. 무작위 차단은 모든 프레임에서 가끔 가려, 손목 카메라에 의존하는 법을 더 고르게 배울 수 있습니다.

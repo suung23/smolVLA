@@ -293,7 +293,7 @@ E2 `train_both` 결과 (test 10편, offline action MAE, 낮을수록 좋음, see
 
 - 모든 방법이 uniform보다 조금 낮습니다. CI가 0을 포함하지 않는 것은 `combined_three_way`뿐이고, 효과는 0.7%입니다.
 - 가장 낮은 것은 **같은 카메라별 비율로 무작위로 가린 `camera_dropout_random`**입니다. `selective`보다도 −0.0023 [−0.0037, −0.0006] 낮습니다(같은 서버).
-- `train_visual`(AWS 담당 팀원)에서도 순서가 같습니다: uniform 0.0698 > `selective_gate_only` 0.0685 > `selective` 0.0683 > `camera_dropout_random` 0.0669.
+- `train_visual`에서도 무작위 차단의 test MAE가 0.0669로 가장 낮았습니다. 같은 카메라별 목표 차단율의 `selective_gate_only` 대비 차이는 −0.0017 [−0.0027, −0.0005]입니다. [train_visual 결과와 시드별 평가 자료](docs/results/train_visual/README.md)
 - 따라서 `selective`의 이득은 신뢰도로 고른 효과가 아니라 카메라 dropout 정규화로 설명됩니다. **C3의 핵심 주장은 이 offline 지표에서 지지되지 않습니다.** 판정과 가능한 이유는 [EXPERIMENTS.md](EXPERIMENTS.md) E6에 있습니다.
 - `selective`, `factorized_vt`, `camera_dropout_random`은 AWS(L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다.
 
