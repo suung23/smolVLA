@@ -270,13 +270,13 @@ configs/
   - 새 테스트 50개가 다루는 범위: AV1 영상의 PyAV 대체 디코딩, detector 확인(에피소드 선택, 검출 통계, 프롬프트 없는 역할 처리), sweep(plan 전개, GPU 분배, 이어서 실행, 실패 격리)과 집계(crossed bootstrap, McNemar), 깨끗한 쌍 짝짓기와 통제, 평가 리포트의 학습 방법 표기, 카메라 신뢰도, gate와 weighter의 일치, random gate의 비율 맞춤, v1 레시피 op, 정답 복원, rollout registry, oracle·shuffled·small-loss 가중, offline 평가의 오차 집계와 paired 비교
 - v1 데이터 6개 저장소를 모두 받았습니다(학습 조건마다 65편 / 97,175프레임). 정답 복원 결과는 팀 문서의 수치(17,940 / 450 / 15 / 150)와 일치합니다.
 
-**진행 상황 (2026-12-13 기준)**
+**진행 상황 (2026-12-14 기준)**
 
 | 단계 | 상태 | 결과 |
 |---|---|---|
 | E1 점수 타당성 (`train_both`) | 완료 | 기존 영상 점수는 오염을 구분 못 함(작업 단계 교란). 새 점수로 q_perception 세제병 0.78, u_cam_high 수증기 0.78. 행동 신뢰도 c는 noise 0.80 / outlier 0.91 / shift 0.77 |
-| E2 `train_both` 본 비교 (`h100_both_b32`, batch 32, 20k step) | 완료 (6방법 × 3 seed) | 아래 표 |
-| E5/E6 `train_visual` 카메라 선택과 무작위 통제 | AWS 담당 진행 중 | E5의 `selective`는 `train_both`만 끝남 |
+| E2 `train_both` 본 비교 (`h100_both_b32`, batch 32, 20k step) | 완료 (7방법 × 3 seed) | 아래 표 |
+| E5/E6 카메라 선택과 무작위 통제 (`train_both`, `train_visual`) | 완료 (2026-12-14) | **두 데이터 모두 무작위 차단이 신뢰도 기반 차단보다 좋음.** 아래 참고 |
 | E2 `e2_scorefree` (batch 8) | 일부 완료 | 아래 "이전 결과" |
 
 E2 `train_both` 결과 (test 10편, offline action MAE, 낮을수록 좋음, seed 3개 × 에피소드 crossed bootstrap 95% CI):
@@ -288,11 +288,14 @@ E2 `train_both` 결과 (test 10편, offline action MAE, 낮을수록 좋음, see
 | combined_vt | 0.0701 [0.0653, 0.0742] | −0.0007 [−0.0014, +0.0002] |
 | combined_three_way | 0.0703 [0.0656, 0.0744] | **−0.0005 [−0.0009, −0.0000]** |
 | factorized_vt | 0.0701 [0.0657, 0.0737] | −0.0007 [−0.0018, +0.0005] |
-| selective | **0.0689** [0.0645, 0.0726] | −0.0019 [−0.0040, +0.0001] |
+| selective | 0.0689 [0.0645, 0.0726] | −0.0019 [−0.0040, +0.0001] |
+| camera_dropout_random (E6 통제) | **0.0666** [0.0624, 0.0703] | **−0.0042 [−0.0059, −0.0027]** |
 
 - 모든 방법이 uniform보다 조금 낮습니다. CI가 0을 포함하지 않는 것은 `combined_three_way`뿐이고, 효과는 0.7%입니다.
-- `selective`의 효과가 가장 큽니다(−2.7%). 하지만 아직 유의하지 않고, 무작위 카메라 가림 통제(E6)가 없어 원인을 단정할 수 없습니다.
-- `selective`와 `factorized_vt`는 AWS(L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다. 세부 내용은 [EXPERIMENTS.md](EXPERIMENTS.md) E2·E5에 있습니다.
+- 가장 낮은 것은 **같은 카메라별 비율로 무작위로 가린 `camera_dropout_random`**입니다. `selective`보다도 −0.0023 [−0.0037, −0.0006] 낮습니다(같은 서버).
+- `train_visual`(AWS 담당 팀원)에서도 순서가 같습니다: uniform 0.0698 > `selective_gate_only` 0.0685 > `selective` 0.0683 > `camera_dropout_random` 0.0669.
+- 따라서 `selective`의 이득은 신뢰도로 고른 효과가 아니라 카메라 dropout 정규화로 설명됩니다. **C3의 핵심 주장은 이 offline 지표에서 지지되지 않습니다.** 판정과 가능한 이유는 [EXPERIMENTS.md](EXPERIMENTS.md) E6에 있습니다.
+- `selective`, `factorized_vt`, `camera_dropout_random`은 AWS(L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다.
 
 이전 결과 (`e2_scorefree`, batch 8, 2026-12-11): uniform `both` 0.0711, `clean` 0.0710으로, 오염 포함 데이터로 학습해도 offline 오차가 거의 같았습니다. 위 표의 차이가 작은 것도 이 지표가 학습 데이터 오염에 둔감하다는 뜻일 수 있습니다.
 
@@ -319,8 +322,8 @@ E2 `train_both` 결과 (test 10편, offline action MAE, 낮을수록 좋음, see
 - offline action 오차는 대리 지표입니다. 성공률은 gym-aloha rollout으로만 잽니다.
 
 **다음 작업**
-1. E5/E6 `train_visual`(AWS 담당): `selective`, `selective_gate_only`, `camera_dropout_random`을 a575a09 이후 코드와 같은 k=3으로 돌립니다.
-2. `train_both`에 `camera_dropout_random`을 추가해 `selective`의 이득이 dropout 증강인지 확인합니다.
+1. 발표용 결과표: `train_both`(H100 담당)와 `train_visual`(AWS 담당)의 test 데이터 버전과 평가 설정을 맞춰 확인한 뒤 함께 정리합니다. `train_both` 자료는 `outputs/share/train_both_b32/`에 있습니다.
+2. C3 재검토: 신뢰도 gate와 무작위 차단을 섞는 방식(예: 신뢰도 낮은 프레임에서 차단 확률을 높이는 확률적 gate)이나, 오염 상황을 직접 재는 평가(오염된 test 입력, closed-loop)로 "어떤 프레임을 가렸나"의 효과를 다시 봅니다.
 3. offline 지표가 둔감한 문제: 오염 구간 프레임만 따로 보는 지표, 또는 closed-loop에 무게를 둡니다.
 4. **LIBERO closed-loop**: 카메라 2대로 C3의 closed-loop 검증. lerobot 0.6.1의 `libero` env를 쓰며 Linux 전용입니다.
 

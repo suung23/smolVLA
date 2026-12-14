@@ -29,3 +29,7 @@ methods:
   combined_three_way: {configs: [configs/weighting/combined.yaml, configs/visibility/v1_visual_trust.yaml], overrides: [weighting.method=combined_three_way, selective_input.gating=off]}
   factorized_vt: {configs: [configs/weighting/factorized.yaml, configs/visibility/v1_visual_trust.yaml], overrides: [selective_input.gating=off]}
   selective: {configs: [configs/weighting/selective.yaml, configs/visibility/v1_visual_trust.yaml]}
+  # E6 control (2026-12-13): random camera masking at the per-camera rates the
+  # trust gate of `selective` produces on the same sidecar (cam_high 0.162,
+  # wrists 0.028 / 0.049), uniform weights. Run on AWS g6e.12xlarge like `selective`.
+  camera_dropout_random: {configs: [configs/weighting/camera_dropout_random.yaml, configs/visibility/v1_visual_trust.yaml]}

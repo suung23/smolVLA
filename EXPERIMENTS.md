@@ -2,7 +2,7 @@
 
 svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으로 돌리고 판정하는지 정리합니다. 방법과 코드 설명은 [README.md](README.md)에 있습니다.
 
-- 최종 수정: 2026-12-13
+- 최종 수정: 2026-12-14
 - 데이터 확정: 팀 v1 데이터셋 `robotvision-vla/aloha-cabinet-v1-*` (태그 `v3.0`)와 closed-loop용 `lerobot/aloha_sim_*_human`
 - 원칙:
   - 수작업 라벨을 쓰지 않습니다.
@@ -19,7 +19,7 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 | P0 | 준비·검증 | 파이프라인이 실제 데이터와 GPU에서 도는가 | smoke만 | 짧은 run 4–5회 | 진행 중 |
 | P1 | **E1** 점수 타당성, **E4** confidence의 추가 정보 | 점수가 맞는 오염에 반응하는가 | 없음 | 점수 산출 4조건 | E1 `train_both` 완료 (2026-12-12) |
 | P2 | **E2** 본 비교 (offline) | 가중 학습이 policy를 좋게 하는가 | ACT | 최대 108 run (우선순위 45) | `train_both` 6방법 × 3 seed 완료 (2026-12-13, batch 32) |
-| P3 | **E5/E6** 카메라 단위 선택 | 카메라 단위 선택이 샘플 단위보다 나은가 | ACT | 24 run (+ threshold sweep) | `train_both` selective 완료. `train_visual`과 E6 통제는 AWS 담당 진행 중 |
+| P3 | **E5/E6** 카메라 단위 선택 | 카메라 단위 선택이 샘플 단위보다 나은가 | ACT | 24 run (+ threshold sweep) | `train_both`·`train_visual` 완료 (2026-12-14). **무작위 차단이 신뢰도 기반 차단보다 좋음 → C3 핵심 주장 미지지** |
 | P4 | **E2-sim, E3** closed loop, 오염 비율 | 성공률도 오르는가, 오염이 많을수록 이득이 커지는가 | ACT + rollout | 36 + 30 run | 대기 |
 | P5 | **E7** 일반화 | SmolVLA와 다른 작업에서도 같은가 | SmolVLA | 핵심 조건만 | 대기 |
 
@@ -248,16 +248,18 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 | combined_vt (새 점수) | 0.0701 [0.0653, 0.0742] | −0.0007 [−0.0014, +0.0002] | H100 |
 | combined_three_way (새 점수) | 0.0703 [0.0656, 0.0744] | −0.0005 [−0.0009, −0.0000] * | H100 |
 | factorized_vt (새 점수) | 0.0701 [0.0657, 0.0737] | −0.0007 [−0.0018, +0.0005] | AWS |
-| selective (새 점수) | **0.0689** [0.0645, 0.0726] | −0.0019 [−0.0040, +0.0001] | AWS |
+| selective (새 점수) | 0.0689 [0.0645, 0.0726] | −0.0019 [−0.0040, +0.0001] | AWS |
+| camera_dropout_random (E6 통제, 2026-12-13 추가) | **0.0666** [0.0624, 0.0703] | **−0.0042 [−0.0059, −0.0027]** * | AWS |
 
 (* CI가 0을 포함하지 않음)
 
 - 위 표의 기존 E2 계획(batch 8)과 설정이 다릅니다. 이 표의 run끼리만 비교합니다. uniform도 같은 설정으로 다시 학습했습니다.
 - 이 기준으로 uniform보다 좋다고 말할 수 있는 것은 `combined_three_way` 하나이고, 효과는 0.7%로 작습니다.
-- `selective`가 가장 낮습니다(−2.7%). 하지만 CI가 0에 걸쳐 있어 아직 유의하지 않습니다.
+- 가장 낮은 것은 E6 통제인 `camera_dropout_random`입니다(−5.9%, 유의). 점수를 쓰는 방법 중에서는 `selective`가 가장 낮지만(−2.7%), CI가 0에 걸쳐 있습니다. 해석은 E6에 있습니다.
 - `combined_vt`가 `combined`와 거의 같은 것은 E1에서 v가 바뀌지 않은 것과 맞습니다.
 - 기존 점수 `factorized`는 영상 신호가 작동하지 않아 취소하고 `factorized_vt`로 대신했습니다.
-- **혼입 요인:** `selective`와 `factorized_vt`는 시간 사정으로 AWS(`g6e.12xlarge`, L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다. 같은 설정과 seed지만 하드웨어와 torch 버전이 다릅니다.
+- **혼입 요인:** `selective`, `factorized_vt`, `camera_dropout_random`은 AWS(`g6e.12xlarge`, L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다. 같은 설정과 seed지만 하드웨어와 torch 버전이 다릅니다. `selective`와 `camera_dropout_random`끼리의 비교에는 이 차이가 없습니다.
+- seed별 수치와 평가 원본은 `outputs/share/train_both_b32/`(git에는 없음)에 있습니다. `per_seed_test.csv`, run별 `eval_test.json`, 평가 설정 README가 들어 있습니다.
 - 학습 중 H100의 영상 디코딩이 CPU 스레드 과다로 느려져, 2026-12-12 오후부터 PyAV 디코더 스레드를 1로 제한했습니다(bcee864). 학습 결과에는 영향이 없고 속도만 바뀝니다.
 
 평가 명령은 `svdt policy-eval -c <학습 설정> <run>/final --split test`입니다. 두 방법의 비교는 `svdt compare A.json B.json`(에피소드 단위 paired bootstrap)으로 합니다.
@@ -291,7 +293,7 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 - 기준값: cam_high 화질 0.846, 가림 0.551; 손목 화질 0.709 / 0.743.
 - 실제 masking 비율: cam_high 16.2%, 손목 2.8% / 4.9%.
 - cam_high masking 비율(깨끗한 / 수증기 / 세제병): 0.10 / 0.45 / 0.09. 세제병 가림은 거의 가리지 못합니다. 가시 비율 신호 자체가 깨끗한 프레임 8%를 가리는 기준에서 가림 프레임 31%만 잡는 수준입니다.
-- E6 통제(`camera_dropout_random`)가 아직 없어, `selective`의 이득이 신뢰도로 고른 효과인지 단순 dropout 증강인지 구분할 수 없습니다.
+- E6 통제(`camera_dropout_random`)는 2026-12-13에 같은 서버에서 추가했습니다. 결과는 E6에 있습니다.
 
 **판정:**
 - selective가 factorized보다 좋아야 합니다(C3의 핵심 주장).
@@ -300,6 +302,22 @@ svdt의 실험 계획서입니다. 무엇을, 어떤 순서로, 어떤 기준으
 ### E6. dropout 증강과 구분 (P3, C3 통제)
 
 selective_gate_only와 camera_dropout_random은 카메라별 masking 비율이 같습니다. 이 둘을 비교합니다. gate_only가 random보다 좋아야 "신뢰도로 고른 것"이 원인이라고 말할 수 있습니다. 차이가 없으면 C3의 효과는 dropout 정규화로 설명됩니다. 이 경우 그 결과를 그대로 보고합니다.
+
+**결과 (2026-12-14):** test action MAE, ACT batch 32, 20k step, seed 3개. 무작위 차단율은 같은 sidecar의 신뢰도 gate 비율에 맞췄습니다(`train_both`: cam_high 0.162, 손목 0.028 / 0.049. 실제 차단율도 같음).
+
+| 데이터 | uniform | selective_gate_only | selective | camera_dropout_random | random − 신뢰도 기반 |
+|---|---|---|---|---|---|
+| `train_both` (H100 담당) | 0.0708 | (안 돌림) | 0.0689 | **0.0666** | selective 대비 −0.0023 [−0.0037, −0.0006] * |
+| `train_visual` (AWS 담당, 팀원 보고) | 0.0698 | 0.0685 | 0.0683 | **0.0669** | gate_only 대비 −0.0017 |
+
+(* paired crossed bootstrap 95% CI가 0을 포함하지 않음. `train_visual`의 CI는 팀원 자료를 받으면 채웁니다.)
+
+**판정: 두 데이터 모두 무작위 차단이 신뢰도 기반 차단보다 낮은 오차를 냈습니다.** 같은 카메라별 비율로 가렸을 때 "어떤 프레임을 가렸나"는 이득을 만들지 못했습니다. `selective`가 uniform보다 낮은 것은 카메라 dropout 정규화로 설명됩니다. E5의 C3 핵심 주장(신뢰도로 고른 차단)은 이 offline 지표에서 지지되지 않습니다.
+
+가능한 이유 (검증 안 됨):
+- 신뢰도 gate는 cam_high의 같은 프레임을 매 epoch 항상 가립니다. 무작위 차단은 모든 프레임에서 가끔 가려, 손목 카메라에 의존하는 법을 더 고르게 배울 수 있습니다.
+- test는 깨끗한 원본 에피소드라 오염 프레임 대처 능력을 직접 재지 않습니다. 정규화 효과는 잘 드러나는 반면 오염 회피 효과는 드러나기 어려운 지표입니다.
+- 신뢰도 gate는 세제병 가림을 거의 못 가립니다(E5: 가림 구간 차단율 0.09).
 
 ### E2-sim. closed-loop 본 비교 (P4, C1)
 
