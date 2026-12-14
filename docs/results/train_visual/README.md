@@ -40,4 +40,5 @@
 
 ## 결과 파일
 
-[시드별 test 평가 JSON 12개](per-seed)에는 에피소드별 MAE와 평가 설정이 들어 있습니다.
+- [시드별 평가 JSON](per-seed)은 실험 폴더마다 `eval_val.json`과 `eval_test.json`을 제공합니다. Validation과 test 각각 12개이며, 각 파일에 에피소드별 MAE와 평가 설정이 들어 있습니다.
+- Validation 집계는 [`uniform` 기준](aggregate_val.json)과 [`camera_dropout_random` 기준](aggregate_val_vs_random.json)으로 확인할 수 있습니다.

@@ -1,0 +1,116 @@
+{
+  "kind": "sweep_aggregate",
+  "metric": "Validation action MAE, lower is better",
+  "rule": "a method beats the baseline only if the paired crossed-bootstrap CI of (method - baseline) lies below 0",
+  "offline": {
+    "visual": {
+      "camera_dropout_random": {
+        "mean_mae": 0.063407,
+        "ci95": [
+          0.059166,
+          0.067313
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.061844,
+          "1001": 0.064605,
+          "1002": 0.063771
+        },
+        "vs_baseline": {
+          "baseline": "uniform",
+          "mean_difference": -0.003387,
+          "ci95": [
+            -0.00463,
+            -0.002318
+          ],
+          "better_than_baseline": true,
+          "worse_than_baseline": false,
+          "paired_seeds": [
+            1000,
+            1001,
+            1002
+          ],
+          "n_episodes": 10
+        }
+      },
+      "selective": {
+        "mean_mae": 0.065604,
+        "ci95": [
+          0.061519,
+          0.069685
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.064557,
+          "1001": 0.066706,
+          "1002": 0.06555
+        },
+        "vs_baseline": {
+          "baseline": "uniform",
+          "mean_difference": -0.001189,
+          "ci95": [
+            -0.002606,
+            0.000181
+          ],
+          "better_than_baseline": false,
+          "worse_than_baseline": false,
+          "paired_seeds": [
+            1000,
+            1001,
+            1002
+          ],
+          "n_episodes": 10
+        }
+      },
+      "selective_gate_only": {
+        "mean_mae": 0.065672,
+        "ci95": [
+          0.061724,
+          0.069586
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.06496,
+          "1001": 0.065881,
+          "1002": 0.066176
+        },
+        "vs_baseline": {
+          "baseline": "uniform",
+          "mean_difference": -0.001121,
+          "ci95": [
+            -0.002605,
+            0.000354
+          ],
+          "better_than_baseline": false,
+          "worse_than_baseline": false,
+          "paired_seeds": [
+            1000,
+            1001,
+            1002
+          ],
+          "n_episodes": 10
+        }
+      },
+      "uniform": {
+        "mean_mae": 0.066793,
+        "ci95": [
+          0.062584,
+          0.071295
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.064965,
+          "1001": 0.068024,
+          "1002": 0.067391
+        }
+      }
+    }
+  },
+  "rollout": {},
+  "runs_without_results": [],
+  "split": "val"
+}
