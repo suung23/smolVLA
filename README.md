@@ -276,7 +276,7 @@ configs/
 |---|---|---|
 | E1 점수 타당성 (`train_both`) | 완료 | 기존 영상 점수는 오염을 구분 못 함(작업 단계 교란). 새 점수로 q_perception 세제병 0.78, u_cam_high 수증기 0.78. 행동 신뢰도 c는 noise 0.80 / outlier 0.91 / shift 0.77 |
 | E2 `train_both` 본 비교 (`h100_both_b32`, batch 32, 20k step) | 완료 (7방법 × 3 seed) | 아래 표 |
-| E5/E6 카메라 선택과 무작위 통제 (`train_both`, `train_visual`) | 완료 (2026-12-14) | **두 데이터 모두 무작위 차단이 신뢰도 기반 차단보다 좋음.** 아래 참고 |
+| E5/E6 카메라 선택과 무작위 통제 (`train_both`, `train_visual`) | 완료 (2026-12-14) | 두 데이터 모두 무작위 차단의 평균 오차가 가장 낮음. **신뢰도로 고른 차단의 추가 이득은 확인되지 않음.** 아래 참고 |
 | E2 `e2_scorefree` (batch 8) | 일부 완료 | 아래 "이전 결과" |
 
 E2 `train_both` 결과 (test 10편, offline action MAE, 낮을수록 좋음, seed 3개 × 에피소드 crossed bootstrap 95% CI):
@@ -294,7 +294,8 @@ E2 `train_both` 결과 (test 10편, offline action MAE, 낮을수록 좋음, see
 - 모든 방법이 uniform보다 조금 낮습니다. CI가 0을 포함하지 않는 것은 `combined_three_way`뿐이고, 효과는 0.7%입니다.
 - 가장 낮은 것은 **같은 카메라별 비율로 무작위로 가린 `camera_dropout_random`**입니다. `selective`보다도 −0.0023 [−0.0037, −0.0006] 낮습니다(같은 서버).
 - `train_visual`에서도 무작위 차단의 test MAE가 0.0669로 가장 낮았습니다. 같은 카메라별 목표 차단율의 `selective_gate_only` 대비 차이는 −0.0017 [−0.0027, −0.0005]입니다. [train_visual 결과와 시드별 평가 자료](docs/results/train_visual/README.md)
-- 따라서 `selective`의 이득은 신뢰도로 고른 효과가 아니라 카메라 dropout 정규화로 설명됩니다. **C3의 핵심 주장은 이 offline 지표에서 지지되지 않습니다.** 판정과 가능한 이유는 [EXPERIMENTS.md](EXPERIMENTS.md) E6에 있습니다.
+- train_visual에서 무작위 차단과 `selective`의 차이는 −0.0014 [−0.0025, +0.0001]로, 신뢰구간이 0을 포함합니다.
+- **같은 차단율에서 신뢰도로 차단할 프레임을 골랐을 때의 추가 이득은 이 offline 평가에서 확인되지 않았습니다.** 판정과 가능한 이유는 [EXPERIMENTS.md](EXPERIMENTS.md) E6에 있습니다.
 - `selective`, `factorized_vt`, `camera_dropout_random`은 AWS(L40S, torch 2.11)에서, 나머지는 H100(torch 2.7.1)에서 학습했습니다.
 
 이전 결과 (`e2_scorefree`, batch 8, 2026-12-11): uniform `both` 0.0711, `clean` 0.0710으로, 오염 포함 데이터로 학습해도 offline 오차가 거의 같았습니다. 위 표의 차이가 작은 것도 이 지표가 학습 데이터 오염에 둔감하다는 뜻일 수 있습니다.
