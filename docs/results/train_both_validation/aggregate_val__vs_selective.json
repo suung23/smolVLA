@@ -1,0 +1,86 @@
+{
+  "kind": "sweep_aggregate",
+  "metric": "test action MAE (lower is better)",
+  "rule": "a method beats the baseline only if the paired crossed-bootstrap CI of (method - baseline) lies below 0",
+  "offline": {
+    "both": {
+      "camera_dropout_random": {
+        "mean_mae": 0.063795,
+        "ci95": [
+          0.059853,
+          0.067621
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.06342,
+          "1001": 0.064516,
+          "1002": 0.063449
+        },
+        "vs_baseline": {
+          "baseline": "selective",
+          "mean_difference": -0.002314,
+          "ci95": [
+            -0.003419,
+            -0.001204
+          ],
+          "better_than_baseline": true,
+          "worse_than_baseline": false,
+          "paired_seeds": [
+            1000,
+            1001,
+            1002
+          ],
+          "n_episodes": 10
+        }
+      },
+      "factorized_vt": {
+        "mean_mae": 0.067598,
+        "ci95": [
+          0.063544,
+          0.071719
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.06754,
+          "1001": 0.06682,
+          "1002": 0.068434
+        },
+        "vs_baseline": {
+          "baseline": "selective",
+          "mean_difference": 0.001489,
+          "ci95": [
+            -0.000253,
+            0.003008
+          ],
+          "better_than_baseline": false,
+          "worse_than_baseline": false,
+          "paired_seeds": [
+            1000,
+            1001,
+            1002
+          ],
+          "n_episodes": 10
+        }
+      },
+      "selective": {
+        "mean_mae": 0.066109,
+        "ci95": [
+          0.062059,
+          0.070173
+        ],
+        "n_seeds": 3,
+        "n_episodes": 10,
+        "per_seed_mae": {
+          "1000": 0.06504,
+          "1001": 0.067161,
+          "1002": 0.066127
+        }
+      }
+    }
+  },
+  "rollout": {},
+  "runs_without_results": [],
+  "split": "val"
+}

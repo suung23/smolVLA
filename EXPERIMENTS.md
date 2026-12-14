@@ -312,6 +312,8 @@ selective_gate_only와 camera_dropout_random은 카메라별 masking 비율이 �
 
 (* paired crossed bootstrap 95% CI가 0을 포함하지 않음.)
 
+**validation 재현 (2026-12-14):** `train_both`의 같은 run을 validation 10편으로 다시 평가했습니다. 무작위 차단 0.0638, `selective` 0.0661로, 차이 −0.0023 [−0.0034, −0.0012] *입니다. test(−0.0023 [−0.0037, −0.0006] *)와 같은 크기입니다. 대상은 AWS에서 학습한 run 9개(`selective`, `factorized_vt`, `camera_dropout_random`)이고, uniform 등 H100 run은 평가하지 않았습니다. `train_visual`의 validation seed별 자료는 팀원에게 요청했습니다. 자료: [docs/results/train_both_validation](docs/results/train_both_validation/README.md)
+
 **판정: 두 학습 조건에서 무작위 차단의 평균 오차가 가장 낮았습니다.** `train_visual`에서 무작위 차단은 `selective_gate_only`보다 오차가 낮았고, `selective` 대비 차이의 신뢰구간은 0을 포함했습니다. 같은 차단율에서 신뢰도로 차단할 프레임을 골랐을 때의 추가 이득은 이 오프라인 평가에서 확인되지 않았습니다.
 
 가능한 이유 (검증 안 됨):
